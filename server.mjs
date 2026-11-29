@@ -446,6 +446,7 @@ async function createWooOrder(order) {
       { key: 'rua_shop', value: order.shop ?? '' },
       { key: 'rua_otp_verified_at', value: order.otpVerifiedAt ?? '' },
       { key: 'rua_otp_phone', value: order.otpVerifiedAt ? (order.phone ?? '') : '' },
+      { key: 'rua_client_order_id', value: order.clientOrderId ?? '' },
       ],
   };
   if (order.shopCustomerId) payload.customer_id = order.shopCustomerId;
@@ -691,6 +692,22 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok }));
       } else if (req.method === 'POST' && req.url === '/api/orders') {
         const body = await readJsonBody(req);
+        const clientOrderId = body.clientOrderId ? String(body.clientOrderId) : null;
+        if (clientOrderId) {
+          // Same order submitted twice (double-tap on Confirm, a dropped response that
+          // the client retried, or the same queued order synced more than once) --
+          // return the order already on record instead of creating a second WooCommerce order.
+          const existing = (await readOrders()).find(o => o.clientOrderId === clientOrderId);
+          if (existing) {
+            res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+              ok: true,
+              orderNumber: existing.orderNumber,
+              synced: !!existing.wooOrderId,
+              duplicate: true,
+            }));
+            return;
+          }
+        }
         const otpVerifiedAt = consumeOtpVerification(String(body.phone || ''));
         const orderNumber = await nextOrderNumber();
         const order = { ...body, orderNumber, receivedAt: new Date().toISOString(), otpVerifiedAt };
