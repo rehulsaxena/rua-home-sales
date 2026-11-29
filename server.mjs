@@ -462,6 +462,139 @@ async function createWooOrder(order) {
   return response.json();
 }
 
+async function fetchWooOrderRaw(id) {
+  const auth = wcAuthHeader();
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders/' + encodeURIComponent(id), {
+    headers: { Authorization: auth },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('WooCommerce order fetch failed: HTTP ' + response.status);
+  return response.json();
+}
+
+// Sales staff can still edit or cancel their own order as long as it has not
+// yet been dispatched (i.e. its WooCommerce status is still 'processing').
+// Managers mark an order dispatched by moving it out of 'processing' from the
+// /orders screen; once that happens these actions are refused.
+function assertEditableByStaff(order, staffId) {
+  if (metaValue(order, 'rua_staff_id') !== String(staffId)) {
+    throw forbidden('You can only change your own orders');
+  }
+  if (order.status !== 'processing') {
+    throw conflict('This order has already been dispatched or closed and can no longer be changed');
+  }
+}
+
+function forbidden(message) { const err = new Error(message); err.statusCode = 403; return err; }
+function conflict(message) { const err = new Error(message); err.statusCode = 409; return err; }
+
+async function cancelOrderWithNote(id, note) {
+  const original = await fetchWooOrderRaw(id);
+  const auth = wcAuthHeader();
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders/' + encodeURIComponent(id), {
+    method: 'PUT',
+    headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'cancelled', customer_note: (original.customer_note || '') + '\n\n' + note }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error('WooCommerce order cancel failed: HTTP ' + response.status + ' ' + text.slice(0, 300));
+  }
+  return response.json();
+}
+
+async function cancelStaffOrder(id, staffId) {
+  const original = await fetchWooOrderRaw(id);
+  assertEditableByStaff(original, staffId);
+  return cancelOrderWithNote(id, 'Cancelled by ' + (metaValue(original, 'rua_staff_name') || ('staff #' + staffId)) + ' before dispatch.');
+}
+
+// WooCommerce's REST API has no reliable way to remove a line item from an
+// existing order (setting quantity to 0 is rejected by some store versions),
+// so an edit is done as: create a fresh order with the new line items
+// (carrying forward the order number, shop, staff and OTP proof), then
+// cancel the original and note which order replaced it.
+async function editStaffOrder(id, staffId, newLines) {
+  const original = await fetchWooOrderRaw(id);
+  assertEditableByStaff(original, staffId);
+  if (!Array.isArray(newLines) || !newLines.length) throw badRequest('Order must have at least one item');
+  const lineItems = newLines.map(l => {
+    const item = { quantity: l.qty, total: Number(l.total).toFixed(2) };
+    if (l.parentId) { item.product_id = l.parentId; item.variation_id = l.id; }
+    else { item.product_id = l.id; }
+    return item;
+  });
+  const orderNumber = metaValue(original, 'rua_order_number');
+  const staffName = metaValue(original, 'rua_staff_name');
+  const payload = {
+    status: 'processing',
+    payment_method: 'rua-sales-app',
+    payment_method_title: 'RUA Sales App (wholesale)',
+    set_paid: false,
+    billing: original.billing,
+    line_items: lineItems,
+    customer_note: 'Order ' + orderNumber + ' (edited by ' + staffName + ', replaces order #' + original.id + ') booked via RUA Sales App.' +
+      (metaValue(original, 'rua_otp_verified_at') ? ' Customer OTP verified at ' + metaValue(original, 'rua_otp_verified_at') + '.' : ' -- NOTE: no OTP verification record found for this order.'),
+    meta_data: [
+      { key: 'rua_order_number', value: orderNumber },
+      { key: 'rua_staff_id', value: metaValue(original, 'rua_staff_id') },
+      { key: 'rua_staff_name', value: staffName },
+      { key: 'rua_shop', value: metaValue(original, 'rua_shop') },
+      { key: 'rua_otp_verified_at', value: metaValue(original, 'rua_otp_verified_at') },
+      { key: 'rua_otp_phone', value: metaValue(original, 'rua_otp_phone') },
+      { key: 'rua_edited_from', value: String(original.id) },
+    ],
+  };
+  if (original.customer_id) payload.customer_id = original.customer_id;
+  const auth = wcAuthHeader();
+  const createRes = await fetch('https://ruahome.in/wp-json/wc/v3/orders', {
+    method: 'POST',
+    headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!createRes.ok) {
+    const text = await createRes.text().catch(() => '');
+    throw new Error('Could not save edited order: HTTP ' + createRes.status + ' ' + text.slice(0, 300));
+  }
+  const newOrder = await createRes.json();
+  await cancelOrderWithNote(original.id, 'Edited by ' + staffName + '; replaced by order ' + orderNumber + ' (#' + newOrder.id + ').');
+  return newOrder;
+}
+
+// Orders for the sales app's own "my pending orders" screen: only this
+// staff member's orders that are still 'processing' (i.e. not yet
+// dispatched), with enough per-line detail (product/variation ids) that the
+// staff member can adjust quantities, remove items, or add new ones.
+async function fetchMyOrders(staffId) {
+  const auth = wcAuthHeader();
+  const params = new URLSearchParams({ per_page: '100', orderby: 'date', order: 'desc', status: 'processing' });
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders?' + params.toString(), {
+    headers: { Authorization: auth },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('WooCommerce orders unavailable: HTTP ' + response.status);
+  const items = await response.json();
+  return items
+    .filter(o => o.payment_method === 'rua-sales-app' && metaValue(o, 'rua_staff_id') === String(staffId))
+    .map(o => ({
+      id: o.id,
+      orderNumber: metaValue(o, 'rua_order_number') || ('#' + o.id),
+      shop: metaValue(o, 'rua_shop') || o.billing?.first_name || '',
+      status: o.status,
+      dateCreated: o.date_created,
+      total: o.total,
+      lineItems: (o.line_items || []).map(li => ({
+        productId: li.product_id,
+        variationId: li.variation_id || null,
+        name: li.name,
+        quantity: li.quantity,
+        total: li.total,
+      })),
+    }));
+}
+
 function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let data = '';
@@ -503,6 +636,24 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const body = await readJsonBody(req);
         const updated = await updateWooOrderStatus(id, String(body.status || ''));
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, status: updated.status }));
+      } else if (req.method === 'GET' && req.url.startsWith('/api/my-orders?')) {
+        const query = new URL(req.url, 'http://internal');
+        const staffId = query.searchParams.get('staffId');
+        if (!staffId) throw badRequest('staffId is required');
+        const list = await fetchMyOrders(staffId);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(list));
+      } else if (req.method === 'PUT' && /^\/api\/orders\/\d+$/.test(req.url)) {
+        const id = req.url.split('/')[3];
+        const body = await readJsonBody(req);
+        const updated = await editStaffOrder(id, String(body.staffId ?? ''), body.lines);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, id: updated.id }));
+      } else if (req.method === 'DELETE' && /^\/api\/orders\/\d+(\?.*)?$/.test(req.url)) {
+        const query = new URL(req.url, 'http://internal');
+        const id = query.pathname.split('/')[3];
+        const staffId = query.searchParams.get('staffId');
+        if (!staffId) throw badRequest('staffId is required');
+        await cancelStaffOrder(id, staffId);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
       } else if (req.method === 'GET' && req.url.startsWith('/api/shop?')) {
         const query = new URL(req.url, 'http://internal');
         const shop = await findShopByPhone(query.searchParams.get('phone'));
