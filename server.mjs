@@ -90,6 +90,56 @@ function staffDirectory() {
   return raw.map(s => ({ id: s.id, name: s.name, passwordHash: createHash('sha256').update(String(s.password)).digest('hex') }));
 }
 
+function managerDirectory() {
+  let raw;
+  try { raw = JSON.parse(process.env.RUA_MANAGERS || '[]'); } catch { raw = []; }
+  return raw.map(s => ({ id: s.id, name: s.name, passwordHash: createHash('sha256').update(String(s.password)).digest('hex') }));
+}
+
+// Orders booked through this app are tagged with payment_method 'rua-sales-app'
+// (see createWooOrder below). This fetches recent WooCommerce orders and keeps
+// only those, for the manager/dispatch Orders screen.
+async function fetchRuaOrders(status) {
+  const auth = wcAuthHeader();
+  const params = new URLSearchParams({ per_page: '100', orderby: 'date', order: 'desc' });
+  if (status) params.set('status', status);
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders?' + params.toString(), {
+    headers: { Authorization: auth },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('WooCommerce orders unavailable: HTTP ' + response.status);
+  const items = await response.json();
+  const metaValue = (order, key) => order.meta_data?.find(m => m.key === key)?.value || '';
+  return items
+    .filter(o => o.payment_method === 'rua-sales-app')
+    .map(o => ({
+      id: o.id,
+      orderNumber: metaValue(o, 'rua_order_number') || ('#' + o.id),
+      shop: metaValue(o, 'rua_shop') || o.billing?.first_name || '',
+      staffName: metaValue(o, 'rua_staff_name') || '',
+      otpVerifiedAt: metaValue(o, 'rua_otp_verified_at') || null,
+      status: o.status,
+      dateCreated: o.date_created,
+      total: o.total,
+      lineItems: (o.line_items || []).map(li => ({ name: li.name, quantity: li.quantity, total: li.total })),
+    }));
+}
+
+async function updateWooOrderStatus(id, status) {
+  const auth = wcAuthHeader();
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders/' + encodeURIComponent(id), {
+    method: 'PUT',
+    headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error('WooCommerce order update failed: HTTP ' + response.status + ' ' + text.slice(0, 300));
+  }
+  return response.json();
+}
+
 const otpStore = new Map();
 const verifiedOtpStore = new Map();
 
@@ -434,11 +484,25 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
       if (req.method === 'GET' && req.url === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(await readFile(new URL('./index.html', import.meta.url)));
+      } else if (req.method === 'GET' && req.url === '/orders') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(await readFile(new URL('./orders.html', import.meta.url)));
       } else if (req.method === 'GET' && req.url === '/api/catalogue') {
         const products = await loadCatalogue(requestPage, requestWcPage);
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(products));
       } else if (req.method === 'GET' && req.url === '/api/staff') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(staffDirectory()));
+      } else if (req.method === 'GET' && req.url === '/api/managers') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(managerDirectory()));
+      } else if (req.method === 'GET' && (req.url === '/api/orders' || req.url.startsWith('/api/orders?'))) {
+        const query = new URL(req.url, 'http://internal');
+        const list = await fetchRuaOrders(query.searchParams.get('status') || undefined);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(list));
+      } else if (req.method === 'POST' && /^\/api\/orders\/\d+\/status$/.test(req.url)) {
+        const id = req.url.split('/')[3];
+        const body = await readJsonBody(req);
+        const updated = await updateWooOrderStatus(id, String(body.status || ''));
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, status: updated.status }));
       } else if (req.method === 'GET' && req.url.startsWith('/api/shop?')) {
         const query = new URL(req.url, 'http://internal');
         const shop = await findShopByPhone(query.searchParams.get('phone'));
