@@ -25,6 +25,7 @@
 <section><b>Product catalogue</b><label for="categoryFilter">Category</label><select id="categoryFilter"><option value="">All categories</option></select><label for="search">Find a product</label><input id="search" type="search" placeholder="Search name or SKU"><p id="catalogueStatus" role="status"></p><div id="products"></div></section>
 <section><b>Order summary</b><div id="cart"></div><p id="total"></p><button id="send">Generate demo OTP</button><div id="otpArea" hidden><p id="hint"></p><input id="otp" inputmode="numeric" placeholder="Enter demo OTP"><button id="confirm">Confirm demo order</button></div><p id="status" role="status"></p></section>
 <section><b>Confirmed orders (this session)</b><div id="orders"></div></section>
+<section><b>My pending orders (editable until dispatched)</b><button id="refreshMyOrders" type="button" class="linkbtn">Refresh</button><p id="myOrdersStatus" role="status"></p><div id="myOrders"></div></section>
 </section>
 
 </main><script>
@@ -316,6 +317,7 @@ loadProducts();
       $('shopHeading').textContent = 'Shop: ' + currentShop.name + ' (' + currentShop.phone + ')';
       $('shopStatus').textContent = '';
       showPage('catalogue');
+      loadMyOrders();
     } catch (err) {
       $('shopStatus').textContent = err.message || 'Could not save shop details. Check your connection and try again.';
       $('shopStatus').className = 'warn';
@@ -414,9 +416,139 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
       cart = [];
       render();
 $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + savedOrder.warning + ')' : '');
+      loadMyOrders();
     } catch {
       $('status').textContent = 'Could not reach the server to confirm. Try again once connected.';
     }
   };
+
+  function renderMyOrderCard(order) {
+    const card = document.createElement('article');
+    card.style.cssText = 'border:1px solid #ddd;border-radius:8px;padding:10px;margin-bottom:10px';
+    const title = document.createElement('b');
+    title.textContent = order.orderNumber + ' — ' + order.shop;
+    const meta = document.createElement('p');
+    meta.className = 'busy';
+    meta.style.margin = '4px 0 10px';
+    meta.textContent = new Date(order.dateCreated).toLocaleString() + ' · Total: ' + money(Number(order.total));
+    card.append(title, meta);
+
+    let editLines = order.lineItems.map(li => ({ id: li.variationId || li.productId, parentId: li.variationId ? li.productId : null, name: li.name, qty: li.quantity, total: Number(li.total) }));
+
+    const linesBox = document.createElement('div');
+    card.append(linesBox);
+
+    function renderLines() {
+      linesBox.replaceChildren();
+      for (const l of editLines) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap';
+        const nameSpan = document.createElement('span');
+        nameSpan.style.cssText = 'flex:1;min-width:140px';
+        nameSpan.textContent = l.name;
+        const qtyInput = document.createElement('input');
+        qtyInput.type = 'number'; qtyInput.min = '1'; qtyInput.value = l.qty; qtyInput.title = 'Quantity';
+        qtyInput.style.cssText = 'width:60px;flex:none';
+        qtyInput.oninput = () => { l.qty = Math.max(1, Number(qtyInput.value) || 1); };
+        const priceInput = document.createElement('input');
+        priceInput.type = 'number'; priceInput.min = '0'; priceInput.step = '0.01'; priceInput.value = l.total.toFixed(2);
+        priceInput.title = 'Line total'; priceInput.style.cssText = 'width:90px;flex:none';
+        priceInput.oninput = () => { l.total = Math.max(0, Number(priceInput.value) || 0); };
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button'; removeBtn.textContent = 'Remove'; removeBtn.style.cssText = 'width:auto;flex:none;margin-top:0';
+        removeBtn.onclick = () => { editLines = editLines.filter(x => x !== l); renderLines(); };
+        row.append(nameSpan, qtyInput, priceInput, removeBtn);
+        linesBox.append(row);
+      }
+      if (!editLines.length) { const p = document.createElement('p'); p.className = 'warn'; p.textContent = 'No items left — use Cancel order instead of saving an empty order.'; linesBox.append(p); }
+    }
+    renderLines();
+
+    const addRow = document.createElement('div');
+    addRow.style.cssText = 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap';
+    const addSelect = document.createElement('select');
+    addSelect.style.cssText = 'flex:1;min-width:160px';
+    addSelect.add(new Option('Add a product…', ''));
+    for (const [id, p] of products) addSelect.add(new Option(p.name, id));
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button'; addBtn.textContent = 'Add item'; addBtn.style.cssText = 'width:auto;flex:none;margin-top:0';
+    addBtn.onclick = () => {
+      const id = Number(addSelect.value);
+      if (!id || !products.has(id)) return;
+      const p = products.get(id);
+      editLines.push({ id, parentId: p.parent_id ?? null, name: p.name, qty: 1, total: p.price });
+      renderLines();
+      addSelect.value = '';
+    };
+    addRow.append(addSelect, addBtn);
+    card.append(addRow);
+
+    const actionRow = document.createElement('div');
+    actionRow.style.cssText = 'display:flex;gap:8px;margin-top:10px';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button'; saveBtn.textContent = 'Save changes'; saveBtn.style.cssText = 'width:auto';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button'; cancelBtn.textContent = 'Cancel order'; cancelBtn.className = 'secondary'; cancelBtn.style.cssText = 'width:auto';
+    const cardStatus = document.createElement('p');
+    cardStatus.setAttribute('role', 'status');
+
+    saveBtn.onclick = async () => {
+      if (!editLines.length) { cardStatus.textContent = 'Order must have at least one item — use Cancel order instead'; cardStatus.className = 'warn'; return; }
+      saveBtn.disabled = true; cardStatus.textContent = 'Saving…'; cardStatus.className = 'busy';
+      try {
+        const response = await fetch('/api/orders/' + order.id, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ staffId: loggedInStaff.id, lines: editLines.map(l => ({ id: l.id, parentId: l.parentId, qty: l.qty, total: l.total })) }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not save changes');
+        loadMyOrders();
+      } catch (err) {
+        cardStatus.textContent = err.message || 'Could not save changes';
+        cardStatus.className = 'warn';
+        saveBtn.disabled = false;
+      }
+    };
+
+    cancelBtn.onclick = async () => {
+      if (!confirm('Cancel order ' + order.orderNumber + '? This cannot be undone from here.')) return;
+      cancelBtn.disabled = true; saveBtn.disabled = true; cardStatus.textContent = 'Cancelling…'; cardStatus.className = 'busy';
+      try {
+        const response = await fetch('/api/orders/' + order.id + '?staffId=' + loggedInStaff.id, { method: 'DELETE' });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not cancel order');
+        loadMyOrders();
+      } catch (err) {
+        cardStatus.textContent = err.message || 'Could not cancel order';
+        cardStatus.className = 'warn';
+        cancelBtn.disabled = false; saveBtn.disabled = false;
+      }
+    };
+
+    actionRow.append(saveBtn, cancelBtn);
+    card.append(actionRow, cardStatus);
+    return card;
+  }
+
+  async function loadMyOrders() {
+    if (!loggedInStaff) return;
+    const status = $('myOrdersStatus');
+    status.textContent = 'Loading your pending orders…';
+    status.className = 'busy';
+    try {
+      const response = await fetch('/api/my-orders?staffId=' + loggedInStaff.id);
+      if (!response.ok) throw new Error('fetch failed');
+      const myOrders = await response.json();
+      $('myOrders').replaceChildren();
+      for (const o of myOrders) $('myOrders').append(renderMyOrderCard(o));
+      status.textContent = myOrders.length ? (myOrders.length + ' order(s) can still be edited or cancelled before dispatch.') : 'No pending orders waiting on dispatch.';
+      status.className = '';
+    } catch {
+      status.textContent = 'Could not load your pending orders (offline?).';
+      status.className = 'warn';
+    }
+  }
+  $('refreshMyOrders').onclick = loadMyOrders;
 
   render();</script></html>
