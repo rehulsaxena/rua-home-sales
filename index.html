@@ -336,6 +336,25 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     return (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2)));
   }
 
+  // Best-effort GPS fix for "where was this order submitted from". Never blocks
+  // or fails the order -- resolves to null on missing permission, no GPS, or
+  // if a fix doesn't arrive within timeoutMs. A position up to 2 minutes old
+  // (maximumAge) is accepted so a recent fix (e.g. from the shop location
+  // capture) can resolve instantly instead of waiting on a fresh one.
+  function getCurrentLocation(timeoutMs){
+    return new Promise(resolve => {
+      if (!navigator.geolocation) return resolve(null);
+      let done = false;
+      const finish = (val) => { if (!done) { done = true; resolve(val); } };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      navigator.geolocation.getCurrentPosition(
+        pos => { clearTimeout(timer); finish({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }); },
+        () => { clearTimeout(timer); finish(null); },
+        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 120000 }
+      );
+    });
+  }
+
   // Same shop + same items -- used to warn before queueing what looks like the
   // same order twice (e.g. staff re-entering it because "No connection" made it
   // look like nothing happened the first time).
@@ -409,7 +428,14 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     const sendBtn = $('send');
     sendBtn.disabled = true; // block a double-tap from queueing/sending this order twice
     try {
-      const response = await fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
+      // Capture GPS alongside the OTP request (not before/after it) so location
+      // doesn't add extra wait on top of the network call -- and so it's still
+      // attached even if the order ends up queued offline.
+      const [response, loc] = await Promise.all([
+        fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) }).then(r => ({ ok: r.ok })).catch(() => ({ ok: false })),
+        getCurrentLocation(8000),
+      ]);
+      if (loc) { order.latitude = loc.latitude; order.longitude = loc.longitude; }
       if (!response.ok) throw new Error('send failed');
       pending = order;
       $('hint').textContent = 'OTP sent to the customer mobile';
@@ -458,11 +484,11 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     const card = document.createElement('article');
     card.style.cssText = 'border:1px solid #ddd;border-radius:8px;padding:10px;margin-bottom:10px';
     const title = document.createElement('b');
-    title.textContent = order.orderNumber + ' — ' + order.shop;
+    title.textContent = order.orderNumber + ' â ' + order.shop;
     const meta = document.createElement('p');
     meta.className = 'busy';
     meta.style.margin = '4px 0 10px';
-    meta.textContent = new Date(order.dateCreated).toLocaleString() + ' · Total: ' + money(Number(order.total));
+    meta.textContent = new Date(order.dateCreated).toLocaleString() + ' Â· Total: ' + money(Number(order.total));
     card.append(title, meta);
 
     let editLines = order.lineItems.map(li => ({ id: li.variationId || li.productId, parentId: li.variationId ? li.productId : null, name: li.name, qty: li.quantity, total: Number(li.total) }));
@@ -492,7 +518,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
         row.append(nameSpan, qtyInput, priceInput, removeBtn);
         linesBox.append(row);
       }
-      if (!editLines.length) { const p = document.createElement('p'); p.className = 'warn'; p.textContent = 'No items left — use Cancel order instead of saving an empty order.'; linesBox.append(p); }
+      if (!editLines.length) { const p = document.createElement('p'); p.className = 'warn'; p.textContent = 'No items left â use Cancel order instead of saving an empty order.'; linesBox.append(p); }
     }
     renderLines();
 
@@ -500,7 +526,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     addRow.style.cssText = 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap';
     const addSelect = document.createElement('select');
     addSelect.style.cssText = 'flex:1;min-width:160px';
-    addSelect.add(new Option('Add a product…', ''));
+    addSelect.add(new Option('Add a productâ¦', ''));
     for (const [id, p] of products) addSelect.add(new Option(p.name, id));
     const addBtn = document.createElement('button');
     addBtn.type = 'button'; addBtn.textContent = 'Add item'; addBtn.style.cssText = 'width:auto;flex:none;margin-top:0';
@@ -525,8 +551,8 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     cardStatus.setAttribute('role', 'status');
 
     saveBtn.onclick = async () => {
-      if (!editLines.length) { cardStatus.textContent = 'Order must have at least one item — use Cancel order instead'; cardStatus.className = 'warn'; return; }
-      saveBtn.disabled = true; cardStatus.textContent = 'Saving…'; cardStatus.className = 'busy';
+      if (!editLines.length) { cardStatus.textContent = 'Order must have at least one item â use Cancel order instead'; cardStatus.className = 'warn'; return; }
+      saveBtn.disabled = true; cardStatus.textContent = 'Savingâ¦'; cardStatus.className = 'busy';
       try {
         const response = await fetch('/api/orders/' + order.id, {
           method: 'PUT',
@@ -545,7 +571,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
 
     cancelBtn.onclick = async () => {
       if (!confirm('Cancel order ' + order.orderNumber + '? This cannot be undone from here.')) return;
-      cancelBtn.disabled = true; saveBtn.disabled = true; cardStatus.textContent = 'Cancelling…'; cardStatus.className = 'busy';
+      cancelBtn.disabled = true; saveBtn.disabled = true; cardStatus.textContent = 'Cancellingâ¦'; cardStatus.className = 'busy';
       try {
         const response = await fetch('/api/orders/' + order.id + '?staffId=' + loggedInStaff.id, { method: 'DELETE' });
         const result = await response.json();
@@ -566,7 +592,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
   async function loadMyOrders() {
     if (!loggedInStaff) return;
     const status = $('myOrdersStatus');
-    status.textContent = 'Loading your pending orders…';
+    status.textContent = 'Loading your pending ordersâ¦';
     status.className = 'busy';
     try {
       const response = await fetch('/api/my-orders?staffId=' + loggedInStaff.id);
