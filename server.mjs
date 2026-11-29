@@ -122,6 +122,8 @@ async function fetchRuaOrders(status) {
       dateCreated: o.date_created,
       total: o.total,
       lineItems: (o.line_items || []).map(li => ({ name: li.name, quantity: li.quantity, total: li.total })),
+      orderLatitude: metaValue(o, 'rua_order_latitude') || null,
+      orderLongitude: metaValue(o, 'rua_order_longitude') || null,
     }));
 }
 
@@ -421,6 +423,13 @@ async function upsertShop(shop) {
   return customerToShop(await response.json());
 }
 
+// The device's own geolocation at the moment the order was submitted -- a plain
+// number check here, not stock proof-of-presence, but enough to flag a bogus or
+// mistyped coordinate before it goes into the order record.
+function validCoord(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+}
+
 async function createWooOrder(order) {
   const { RUA_WP_USER, RUA_WP_APP_PASSWORD } = process.env;
   if (!RUA_WP_USER || !RUA_WP_APP_PASSWORD) throw new Error('WooCommerce credentials missing');
@@ -431,6 +440,9 @@ async function createWooOrder(order) {
     else { item.product_id = l.id; }
     return item;
   });
+  const lat = Number(order.latitude), lng = Number(order.longitude);
+  const hasLocation = validCoord(lat, lng);
+  const locationNote = hasLocation ? ' Submitted near https://maps.google.com/?q=' + lat + ',' + lng + '.' : '';
   const payload = {
     status: 'processing',
     payment_method: 'rua-sales-app',
@@ -438,7 +450,7 @@ async function createWooOrder(order) {
     set_paid: false,
     billing: { first_name: order.shop || 'Wholesale customer', phone: order.phone || '' },
     line_items: lineItems,
-    customer_note: 'Order ' + (order.orderNumber || '') + ' booked via RUA Sales App by ' + (order.staffName || ('staff #' + order.staffId)) + (order.otpVerifiedAt ? '. Customer OTP verified at ' + order.otpVerifiedAt + ' for ' + (order.phone || 'the mobile number on file') + '.' : ' -- NOTE: no OTP verification record found for this order.'),
+    customer_note: 'Order ' + (order.orderNumber || '') + ' booked via RUA Sales App by ' + (order.staffName || ('staff #' + order.staffId)) + (order.otpVerifiedAt ? '. Customer OTP verified at ' + order.otpVerifiedAt + ' for ' + (order.phone || 'the mobile number on file') + '.' : ' -- NOTE: no OTP verification record found for this order.') + locationNote,
     meta_data: [
       { key: 'rua_order_number', value: order.orderNumber ?? '' },
       { key: 'rua_staff_id', value: String(order.staffId ?? '') },
@@ -447,6 +459,8 @@ async function createWooOrder(order) {
       { key: 'rua_otp_verified_at', value: order.otpVerifiedAt ?? '' },
       { key: 'rua_otp_phone', value: order.otpVerifiedAt ? (order.phone ?? '') : '' },
       { key: 'rua_client_order_id', value: order.clientOrderId ?? '' },
+      { key: 'rua_order_latitude', value: hasLocation ? String(lat) : '' },
+      { key: 'rua_order_longitude', value: hasLocation ? String(lng) : '' },
       ],
   };
   if (order.shopCustomerId) payload.customer_id = order.shopCustomerId;
