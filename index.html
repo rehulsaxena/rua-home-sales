@@ -332,6 +332,22 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
   function lines(){return cart.map(c=>{let p=products.get(c.id);return {...c,name:p.name,stock:p.stock,pool:p.stock_pool??p.id,parentId:p.parent_id??null,total:Math.round(c.rate*c.qty*100)/100}})}
   function render(){invalidate();$('cart').replaceChildren();for(const l of lines()){let a=document.createElement('article');a.textContent=l.name+' \u00D7 '+l.qty+' @ '+money(l.rate)+' = '+money(l.total);if(l.stock==null||lines().filter(item=>item.pool===l.pool).reduce((qty,item)=>qty+item.qty,0)>l.stock){let w=document.createElement('p');w.className='warn';w.textContent=l.stock==null?'Stock warning: quantity unavailable':'Stock warning: only '+l.stock+' available across the selected options';a.append(w)}let b=document.createElement('button');b.textContent='Remove';b.onclick=()=>{cart=cart.filter(c=>c.lineId!==l.lineId);render()};a.append(b);$('cart').append(a)}$('total').textContent='Subtotal (tax not configured): '+money(lines().reduce((s,l)=>s+l.total,0))}
 
+  function newClientOrderId(){
+    return (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2)));
+  }
+
+  // Same shop + same items -- used to warn before queueing what looks like the
+  // same order twice (e.g. staff re-entering it because "No connection" made it
+  // look like nothing happened the first time).
+  function orderSignature(order){
+    return (order.phone || '') + '|' + (order.lines || []).map(l => l.id + ':' + l.qty).sort().join(',');
+  }
+
+  function isDuplicateQueued(order){
+    const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
+    return queue.some(o => orderSignature(o) === orderSignature(order));
+  }
+
   function queueOfflineOrder(order){
     const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
     queue.push(order);
@@ -356,16 +372,17 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
       a.textContent = order.shop + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' waiting to sync';
       const b = document.createElement('button');
       b.textContent = 'Retry sync';
-      b.onclick = () => retrySync(index);
+      b.onclick = () => retrySync(index, b);
       a.append(b);
       box.append(a);
     });
   }
 
-  async function retrySync(index){
+  async function retrySync(index, btn){
     const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
     const order = queue[index];
     if (!order) return;
+    if (btn) btn.disabled = true; // block a second tap while this retry is in flight
     try {
       const response = await fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
       if (!response.ok) throw new Error('offline');
@@ -378,6 +395,8 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
       $('otpArea').hidden = false;
     } catch {
       alert('Still offline. Try again once connected.');
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
   renderPendingSync();
@@ -386,7 +405,9 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     if (!loggedInStaff) return alert('Log in first');
     if (!currentShop) return alert('Enter shop details first');
     if (!cart.length) return alert('Add at least one product');
-    const order = { shop: currentShop.name, phone: currentShop.phone, shopCustomerId: currentShop.customerId, staffId: loggedInStaff.id, staffName: loggedInStaff.name, lines: lines() };
+    const order = { shop: currentShop.name, phone: currentShop.phone, shopCustomerId: currentShop.customerId, staffId: loggedInStaff.id, staffName: loggedInStaff.name, lines: lines(), clientOrderId: newClientOrderId() };
+    const sendBtn = $('send');
+    sendBtn.disabled = true; // block a double-tap from queueing/sending this order twice
     try {
       const response = await fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
       if (!response.ok) throw new Error('send failed');
@@ -396,13 +417,22 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
       $('otpArea').hidden = false;
       $('status').textContent = '';
     } catch {
-      queueOfflineOrder(order);
-      $('status').textContent = 'No connection. Order queued and will sync once online.';
+      if (isDuplicateQueued(order) && !confirm('An order for this shop with the same items is already waiting to sync. Add this as a separate order anyway?')) {
+        $('status').textContent = 'Not queued -- it matches an order already waiting to sync.';
+      } else {
+        queueOfflineOrder(order);
+        $('status').textContent = 'No connection. Order queued and will sync once online.';
+      }
+    } finally {
+      sendBtn.disabled = false;
     }
   };
 
   $('confirm').onclick = async () => {
     if (!pending) return;
+    const confirmBtn = $('confirm');
+    if (confirmBtn.disabled) return; // a confirm for this order is already in flight
+    confirmBtn.disabled = true; // block a double-tap from creating the order twice
     try {
       const response = await fetch('/api/otp/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: pending.phone, code: $('otp').value }) });
       const result = await response.json();
@@ -419,6 +449,8 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
       loadMyOrders();
     } catch {
       $('status').textContent = 'Could not reach the server to confirm. Try again once connected.';
+    } finally {
+      confirmBtn.disabled = false;
     }
   };
 
