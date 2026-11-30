@@ -168,31 +168,9 @@ function formatOrderSummary(order) {
   return { itemLines, total: '\u20B9' + total.toFixed(2) };
 }
 
-async function sendOtpViaInterakt(phone, code, order) {
-  const { INTERAKT_API_KEY, INTERAKT_WA_TEMPLATE_NAME, INTERAKT_WA_ORDER_TEMPLATE_NAME, INTERAKT_WA_LANGUAGE_CODE } = process.env;
-  if (!INTERAKT_API_KEY) {
-    throw new Error('Interakt credentials missing: set INTERAKT_API_KEY');
-  }
-  const { countryCode, phoneNumber } = splitIndianMobile(phone);
-  const summary = formatOrderSummary(order);
-  let template;
-  if (summary && INTERAKT_WA_ORDER_TEMPLATE_NAME) {
-    template = {
-      name: INTERAKT_WA_ORDER_TEMPLATE_NAME,
-      languageCode: INTERAKT_WA_LANGUAGE_CODE || 'en',
-      bodyValues: [summary.itemLines, summary.total, code],
-    };
-  } else {
-    if (!INTERAKT_WA_TEMPLATE_NAME) {
-      throw new Error('Interakt credentials missing: set INTERAKT_WA_TEMPLATE_NAME');
-    }
-    template = {
-      name: INTERAKT_WA_TEMPLATE_NAME,
-      languageCode: INTERAKT_WA_LANGUAGE_CODE || 'en',
-      bodyValues: [code],
-      buttonValues: { '0': [code] },
-    };
-  }
+// Sends one WhatsApp template message via Interakt and returns the parsed response.
+// Throws (with the template name in the message) on any non-2xx response.
+async function sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, template) {
   const response = await fetch('https://api.interakt.ai/v1/public/message/', {
     method: 'POST',
     headers: { Authorization: 'Basic ' + INTERAKT_API_KEY, 'Content-Type': 'application/json' },
@@ -201,9 +179,56 @@ async function sendOtpViaInterakt(phone, code, order) {
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error('Interakt send failed: ' + (result.message || ('HTTP ' + response.status)));
+    throw new Error('Interakt send failed (' + template.name + '): ' + (result.message || ('HTTP ' + response.status)));
   }
-  return { sent: true, provider: summary && INTERAKT_WA_ORDER_TEMPLATE_NAME ? 'interakt-whatsapp-order' : 'interakt-whatsapp' };
+  return result;
+}
+
+// Sends the order confirmation as two separate WhatsApp templates, in order:
+//   1) INTERAKT_WA_ORDER_TEMPLATE_NAME -- a Utility template carrying the order
+//      details (items + total) and a line telling the customer an OTP follows.
+//      Best-effort: if this fails, we still go on to send the OTP (below),
+//      since verifying the order is more important than the courtesy message.
+//   2) INTERAKT_WA_TEMPLATE_NAME -- the Authentication-category template
+//      carrying only the OTP code (Meta locks this template's body text, so
+//      it can never carry order details itself -- that's why step 1 exists
+//      as a separate message).
+async function sendOtpViaInterakt(phone, code, order) {
+  const { INTERAKT_API_KEY, INTERAKT_WA_TEMPLATE_NAME, INTERAKT_WA_ORDER_TEMPLATE_NAME, INTERAKT_WA_LANGUAGE_CODE } = process.env;
+  if (!INTERAKT_API_KEY) {
+    throw new Error('Interakt credentials missing: set INTERAKT_API_KEY');
+  }
+  if (!INTERAKT_WA_TEMPLATE_NAME) {
+    throw new Error('Interakt credentials missing: set INTERAKT_WA_TEMPLATE_NAME (the Authentication OTP template, e.g. order_verification_otp)');
+  }
+  const { countryCode, phoneNumber } = splitIndianMobile(phone);
+  const summary = formatOrderSummary(order);
+  const languageCode = INTERAKT_WA_LANGUAGE_CODE || 'en';
+
+  let orderDetailsSent = false;
+  let orderDetailsWarning;
+  if (summary && INTERAKT_WA_ORDER_TEMPLATE_NAME) {
+    try {
+      await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
+        name: INTERAKT_WA_ORDER_TEMPLATE_NAME,
+        languageCode,
+        bodyValues: [summary.itemLines, summary.total],
+      });
+      orderDetailsSent = true;
+    } catch (err) {
+      orderDetailsWarning = err.message;
+    }
+  }
+
+  // The OTP itself must go through -- let a failure here throw and fail the request.
+  await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
+    name: INTERAKT_WA_TEMPLATE_NAME,
+    languageCode,
+    bodyValues: [code],
+    buttonValues: { '0': [code] },
+  });
+
+  return { sent: true, provider: 'interakt-whatsapp', orderDetailsSent, orderDetailsWarning };
 }
 
 async function sendOtpViaMsg91(phone, code) {
