@@ -217,6 +217,7 @@ async function sendOtpViaInterakt(phone, code, order) {
       orderDetailsSent = true;
     } catch (err) {
       orderDetailsWarning = err.message;
+      console.error('Order-details WhatsApp template failed (continuing to send OTP):', err.message);
     }
   }
 
@@ -276,7 +277,17 @@ async function sendOtp(phone, order) {
     ]);
     const sentOn = [];
     const failures = [];
-    if (wa.status === 'fulfilled') sentOn.push('whatsapp'); else failures.push('whatsapp: ' + wa.reason.message);
+    if (wa.status === 'fulfilled') {
+      sentOn.push('whatsapp');
+      // sendOtpViaInterakt's order-details outcome is informational only (the OTP
+      // itself already went through) -- surface it as a warning rather than a
+      // channel failure, so it doesn't look like the OTP failed to send.
+      if (wa.value && wa.value.orderDetailsWarning) {
+        failures.push('whatsapp order-details message: ' + wa.value.orderDetailsWarning);
+      }
+    } else {
+      failures.push('whatsapp: ' + wa.reason.message);
+    }
     if (sms.status === 'fulfilled') sentOn.push('sms'); else failures.push('sms: ' + sms.reason.message);
     if (!sentOn.length) throw new Error('Could not send OTP on any channel -- ' + failures.join('; '));
     return { sent: true, channels: sentOn, warnings: failures.length ? failures : undefined };
