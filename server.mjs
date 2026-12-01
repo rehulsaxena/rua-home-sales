@@ -225,13 +225,20 @@ async function sendOtpViaInterakt(phone, code, order) {
     }
   }
 
-  // The OTP itself must go through -- let a failure here throw and fail the request.
-  await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
-    name: INTERAKT_WA_TEMPLATE_NAME,
-    languageCode,
-    bodyValues: [code],
-    buttonValues: { '0': [code] },
-  });
+  // The OTP itself must go through -- let a failure here fail the request, but
+  // log the reason first, since otherwise a failure here is invisible: it only
+  // ever surfaced as a 'whatsapp' entry missing from the client's JSON response.
+  try {
+    await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
+      name: INTERAKT_WA_TEMPLATE_NAME,
+      languageCode,
+      bodyValues: [code],
+      buttonValues: { '0': [code] },
+    });
+  } catch (err) {
+    console.error('OTP WhatsApp template failed:', err.message);
+    throw err;
+  }
 
   return { sent: true, provider: 'interakt-whatsapp', orderDetailsSent, orderDetailsWarning };
 }
