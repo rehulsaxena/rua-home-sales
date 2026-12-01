@@ -161,9 +161,13 @@ function splitIndianMobile(phone) {
 
 function formatOrderSummary(order) {
   if (!order || !Array.isArray(order.lines) || !order.lines.length) return null;
+  // WhatsApp template variables reject tabs, newlines, and 3+ consecutive spaces
+  // (Interakt: "Body's variable value should not contain any tabs, newline or
+  // more than 2 consecutive spaces"), so multiple items must be joined on one
+  // line rather than with '\n'.
   const itemLines = order.lines
   .map(l => (l.name || 'Item') + ' x' + l.qty + ' - ' + '\u20B9' + Number(l.total || 0).toFixed(2))
-  .join('\n');
+  .join(', ');
   const total = order.lines.reduce((sum, l) => sum + Number(l.total || 0), 0);
   return { itemLines, total: '\u20B9' + total.toFixed(2) };
 }
