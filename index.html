@@ -310,7 +310,21 @@ loadProducts();
       if (shopLat != null && shopLng != null) { payload.latitude = shopLat; payload.longitude = shopLng; }
       if ($('shopPan').files[0]) payload.panPhoto = await resizeImageToDataUrl($('shopPan').files[0], 1280, 0.72);
       if ($('shopAadhaar').files[0]) payload.aadhaarPhoto = await resizeImageToDataUrl($('shopAadhaar').files[0], 1280, 0.72);
-      const response = await fetch('/api/shop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      let response;
+      try {
+        response = await fetch('/api/shop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      } catch {
+        // No connection at all -- don't block the staff member from starting this
+        // order. Save the company details locally (same pattern as offline orders)
+        // and let them proceed with a placeholder customer id; it's synced for real
+        // the moment they're back online (see syncPendingShop).
+        currentShop = queueOfflineShop(payload);
+        $('shopHeading').textContent = 'Shop: ' + currentShop.name + ' (' + currentShop.phone + ') — offline, will sync';
+        $('shopStatus').textContent = 'No connection. Company details saved locally and will sync once online.';
+        showPage('catalogue');
+        loadMyOrders();
+        return;
+      }
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not save shop details');
       currentShop = result;
@@ -420,6 +434,86 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
   }
   renderPendingSync();
 
+  // Offline company (shop) details -- same idea as offline orders above: if
+  // /api/shop can't be reached, keep the entered details locally under a
+  // placeholder customer id so the staff member can carry on building the
+  // order, and sync the real record the moment connectivity returns.
+  function queueOfflineShop(payload){
+    const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
+    const existingIndex = queue.findIndex(s => s.phone === payload.phone);
+    if (existingIndex >= 0) queue[existingIndex] = payload; else queue.push(payload);
+    localStorage.setItem('rua_pending_shops', JSON.stringify(queue));
+    renderPendingShopSync();
+    return { customerId: 'local-' + payload.phone, name: payload.name, phone: payload.phone, address: payload.address, secondaryPhone: payload.secondaryPhone, gst: payload.gst, latitude: payload.latitude, longitude: payload.longitude, pendingSync: true };
+  }
+
+  function renderPendingShopSync(){
+    const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
+    let box = document.getElementById('pendingShopSync');
+    if (!box) {
+      box = document.createElement('section');
+      box.id = 'pendingShopSync';
+      const heading = document.createElement('b');
+      heading.textContent = 'Pending sync (offline companies)';
+      box.append(heading);
+      $('orders').closest('section').before(box);
+    }
+    box.hidden = !queue.length;
+    box.querySelectorAll('article').forEach(a => a.remove());
+    queue.forEach((shop, index) => {
+      const a = document.createElement('article');
+      a.textContent = shop.name + ' (' + shop.phone + ') waiting to sync';
+      const b = document.createElement('button');
+      b.textContent = 'Retry sync';
+      b.onclick = () => retryShopSync(index, b);
+      a.append(b);
+      box.append(a);
+    });
+  }
+
+  // Pushes one queued company to the server. Returns the server's saved shop
+  // record on success (and removes it from the queue), or null if it's still
+  // unreachable. If this shop is the one currently in use, currentShop is
+  // updated in place so the real customer id flows into the order the staff
+  // member is already building.
+  async function syncPendingShop(index){
+    const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
+    const payload = queue[index];
+    if (!payload) return null;
+    try {
+      const response = await fetch('/api/shop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const result = await response.json();
+      if (!response.ok) return null;
+      queue.splice(index, 1);
+      localStorage.setItem('rua_pending_shops', JSON.stringify(queue));
+      renderPendingShopSync();
+      if (currentShop && currentShop.phone === result.phone) {
+        currentShop = result;
+        $('shopHeading').textContent = 'Shop: ' + currentShop.name + ' (' + currentShop.phone + ')';
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  async function retryShopSync(index, btn){
+    if (btn) btn.disabled = true;
+    const result = await syncPendingShop(index);
+    if (!result) alert('Still offline. Try again once connected.');
+    if (btn) btn.disabled = false;
+  }
+  renderPendingShopSync();
+
+  // Best-effort: as soon as the device comes back online, try syncing any
+  // queued company so its real customer id is ready before the staff member
+  // gets to confirming an order (that step needs connectivity anyway, but
+  // this avoids making them tap "Retry sync" by hand every time).
+  window.addEventListener('online', () => {
+    const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
+    queue.forEach((_, index) => syncPendingShop(index));
+  });
+
   $('send').onclick = async () => {
     if (!loggedInStaff) return alert('Log in first');
     if (!currentShop) return alert('Enter shop details first');
@@ -460,6 +554,18 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     if (confirmBtn.disabled) return; // a confirm for this order is already in flight
     confirmBtn.disabled = true; // block a double-tap from creating the order twice
     try {
+      // If the company was saved while offline, it's still carrying a local
+      // placeholder customer id -- resolve the real one now (we must have
+      // connectivity to get this far at all) so the CRM order links to the
+      // actual customer record instead of the placeholder.
+      if (pending.shopCustomerId && String(pending.shopCustomerId).startsWith('local-')) {
+        const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
+        const index = queue.findIndex(s => s.phone === pending.phone);
+        if (index >= 0) {
+          const synced = await syncPendingShop(index);
+          if (synced && synced.customerId) pending.shopCustomerId = synced.customerId;
+        }
+      }
       const response = await fetch('/api/otp/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: pending.phone, code: $('otp').value }) });
       const result = await response.json();
       if (!response.ok || !result.ok) { $('status').textContent = 'Incorrect or expired OTP'; return; }
