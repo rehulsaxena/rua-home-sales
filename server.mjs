@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -325,6 +325,183 @@ function consumeOtpVerification(phone) {
   if (!at || Date.now() - at > 15 * 60 * 1000) return null; // 15 min to complete the order after OTP
   verifiedOtpStore.delete(phone);
   return new Date(at).toISOString();
+}
+
+// --- Order-confirmation link (no code to share) ---------------------------
+// Instead of reading out a 6-digit code, the customer taps a one-time link on
+// their own phone, which shows the actual order and a Confirm button. The
+// token is long and random (never typed or spoken by anyone), single-use, and
+// expires -- so there's nothing a staff member could coach a customer through
+// or intercept. This runs alongside the OTP path; ORDER_CONFIRMATION_METHOD
+// picks which one the sales app uses, so the link channel can be wired up and
+// tested without touching the existing OTP flow.
+const confirmationStore = new Map(); // token -> { phone, lines, createdAt, expires, confirmedAt }
+const confirmedByPhone = new Map(); // phone -> confirmedAt (ms), mirrors verifiedOtpStore
+
+function createConfirmationToken(phone, order) {
+  const token = randomBytes(32).toString('hex');
+  confirmationStore.set(token, {
+    phone,
+    lines: Array.isArray(order?.lines) ? order.lines : [],
+    createdAt: Date.now(),
+    expires: Date.now() + 30 * 60 * 1000, // 30 min to open and tap the link
+    confirmedAt: null,
+  });
+  return token;
+}
+
+function getConfirmation(token) {
+  const entry = confirmationStore.get(token);
+  if (!entry || Date.now() > entry.expires) return null;
+  return entry;
+}
+
+// Marks a token confirmed. Idempotent -- tapping an already-confirmed link
+// (e.g. the customer taps twice, or re-opens the page) still reports success
+// rather than an error.
+function confirmToken(token) {
+  const entry = getConfirmation(token);
+  if (!entry) return null;
+  if (!entry.confirmedAt) {
+    entry.confirmedAt = Date.now();
+    confirmedByPhone.set(entry.phone, entry.confirmedAt);
+  }
+  return entry;
+}
+
+// Mirrors consumeOtpVerification: the proof an order carries that the
+// customer approved it, independent of anything the client sends. A slightly
+// longer window than OTP's (20 vs 15 min) since tapping a link the customer
+// has to actually open takes a bit longer than reading out a code.
+function consumeConfirmation(phone) {
+  const at = confirmedByPhone.get(phone);
+  if (!at || Date.now() - at > 20 * 60 * 1000) return null;
+  confirmedByPhone.delete(phone);
+  return new Date(at).toISOString();
+}
+
+function confirmationSummary(entry) {
+  const total = (entry.lines || []).reduce((sum, l) => sum + Number(l.total || 0), 0);
+  return {
+    lines: (entry.lines || []).map(l => ({ name: l.name || 'Item', qty: l.qty, total: Number(l.total || 0) })),
+    total,
+  };
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function renderConfirmPage(token, entry) {
+  if (!entry) {
+    return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<title>RUA HOME order confirmation</title>' +
+      '<style>body{font:16px system-ui;background:#fff;color:#111;margin:0;padding:24px}main{max-width:420px;margin:40px auto;text-align:center}' +
+      'h1{font-size:20px}p{color:#555}</style><main><h1>This confirmation link has expired or was already used</h1>' +
+      '<p>Ask the RUA HOME sales executive to send a new one.</p></main></html>';
+  }
+  const summary = confirmationSummary(entry);
+  const rows = summary.lines.map(l =>
+    '<tr><td>' + escapeHtml(l.name) + ' &times;' + escapeHtml(l.qty) + '</td><td style="text-align:right">₹' + l.total.toFixed(2) + '</td></tr>'
+  ).join('');
+  const already = !!entry.confirmedAt;
+  return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>Confirm your RUA HOME order</title>' +
+    '<style>body{font:16px system-ui;background:#fff;color:#111;margin:0}main{max-width:420px;margin:auto;padding:24px}' +
+    'table{width:100%;border-collapse:collapse;margin:16px 0}td{padding:8px 0;border-bottom:1px solid #eee}' +
+    '.total{font-weight:bold;font-size:18px}button{background:#1a8f3c;color:white;border:0;border-radius:8px;padding:14px;font:inherit;width:100%;margin-top:12px}' +
+    'button:disabled{background:#999}#status{margin-top:12px;font-weight:bold}</style>' +
+    '<main><h2>Confirm your RUA HOME order</h2>' +
+    '<p>Please review the items below. Only tap Confirm if this matches what you agreed with the RUA HOME sales executive.</p>' +
+    '<table>' + rows + '<tr><td class="total">Total</td><td class="total" style="text-align:right">₹' + summary.total.toFixed(2) + '</td></tr></table>' +
+    '<button id="confirmBtn"' + (already ? ' disabled' : '') + '>' + (already ? 'Already confirmed' : 'Confirm this order') + '</button>' +
+    '<p id="status">' + (already ? 'You already confirmed this order.' : '') + '</p>' +
+    '<script>' +
+    'document.getElementById("confirmBtn").onclick = async () => {' +
+    'const btn = document.getElementById("confirmBtn"); btn.disabled = true;' +
+    'try {' +
+    'const r = await fetch("/api/confirm/" + ' + JSON.stringify(token) + ', { method: "POST" });' +
+    'if (!r.ok) throw new Error("failed");' +
+    'btn.textContent = "Confirmed"; document.getElementById("status").textContent = "Thank you -- your order is confirmed.";' +
+    '} catch { btn.disabled = false; document.getElementById("status").textContent = "Could not confirm. Check your connection and try again."; }' +
+    '};' +
+    '</script></main></html>';
+}
+
+function publicBaseUrl(req) {
+  if (process.env.RUA_PUBLIC_URL) return process.env.RUA_PUBLIC_URL.replace(/\/$/, '');
+  const host = req?.headers?.host;
+  if (!host) throw new Error('Cannot determine public URL: set RUA_PUBLIC_URL');
+  return 'https://' + host;
+}
+
+async function sendConfirmationLinkViaInterakt(phone, link) {
+  const { INTERAKT_API_KEY, INTERAKT_WA_LINK_TEMPLATE_NAME, INTERAKT_WA_LANGUAGE_CODE } = process.env;
+  if (!INTERAKT_API_KEY) throw new Error('Interakt credentials missing: set INTERAKT_API_KEY');
+  if (!INTERAKT_WA_LINK_TEMPLATE_NAME) {
+    throw new Error('Interakt credentials missing: set INTERAKT_WA_LINK_TEMPLATE_NAME (the Utility template carrying the confirmation link)');
+  }
+  const { countryCode, phoneNumber } = splitIndianMobile(phone);
+  // The link template's URL button carries a dynamic suffix (just the token),
+  // appended to the button's own configured base URL on Meta's side -- so the
+  // button value sent here is the token/suffix, not the full link.
+  const token = link.split('/').pop();
+  await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
+    name: INTERAKT_WA_LINK_TEMPLATE_NAME,
+    languageCode: INTERAKT_WA_LANGUAGE_CODE || 'en',
+    bodyValues: [],
+    buttonValues: { '0': [token] },
+  });
+  return { sent: true, provider: 'interakt-whatsapp' };
+}
+
+async function sendConfirmationLinkViaMsg91(phone, link) {
+  const { MSG91_AUTH_KEY, MSG91_LINK_TEMPLATE_ID, MSG91_LINK_VAR_NAME } = process.env;
+  if (!MSG91_AUTH_KEY || !MSG91_LINK_TEMPLATE_ID) {
+    throw new Error('MSG91 credentials missing: set MSG91_AUTH_KEY and MSG91_LINK_TEMPLATE_ID');
+  }
+  const varName = MSG91_LINK_VAR_NAME || 'link';
+  const mobile = normalizeIndianMobile(phone);
+  const response = await fetch('https://control.msg91.com/api/v5/flow', {
+    method: 'POST',
+    headers: { authkey: MSG91_AUTH_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      template_id: MSG91_LINK_TEMPLATE_ID,
+      short_url: '0',
+      recipients: [{ mobiles: mobile, [varName]: link }],
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.type === 'error') {
+    throw new Error('MSG91 send failed: ' + (result.message || ('HTTP ' + response.status)));
+  }
+  return { sent: true, provider: 'msg91' };
+}
+
+async function sendConfirmationLink(phone, order, req) {
+  const token = createConfirmationToken(phone, order);
+  const link = publicBaseUrl(req) + '/confirm/' + token;
+  const provider = process.env.CONFIRMATION_PROVIDER;
+  if (!provider || provider === 'console') {
+    console.error('SIMULATED confirmation link for', phone, ':', link);
+    return { token, simulated: true, link };
+  }
+  if (provider === 'msg91') { await sendConfirmationLinkViaMsg91(phone, link); return { token }; }
+  if (provider === 'interakt') { await sendConfirmationLinkViaInterakt(phone, link); return { token }; }
+  if (provider === 'both') {
+    const [wa, sms] = await Promise.allSettled([
+      sendConfirmationLinkViaInterakt(phone, link),
+      sendConfirmationLinkViaMsg91(phone, link),
+    ]);
+    const sentOn = [];
+    const failures = [];
+    if (wa.status === 'fulfilled') sentOn.push('whatsapp'); else failures.push('whatsapp: ' + wa.reason.message);
+    if (sms.status === 'fulfilled') sentOn.push('sms'); else failures.push('sms: ' + sms.reason.message);
+    if (!sentOn.length) throw new Error('Could not send confirmation link on any channel -- ' + failures.join('; '));
+    return { token, channels: sentOn, warnings: failures.length ? failures : undefined };
+  }
+  throw new Error('Unsupported CONFIRMATION_PROVIDER: ' + provider);
 }
 
 async function readOrders() {
@@ -682,6 +859,13 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
       } else if (req.method === 'GET' && req.url === '/orders') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(await readFile(new URL('./orders.html', import.meta.url)));
+      } else if (req.method === 'GET' && /^\/confirm\/[0-9a-f]{64}$/.test(req.url)) {
+        const token = req.url.split('/')[2];
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderConfirmPage(token, getConfirmation(token)));
+      } else if (req.method === 'GET' && req.url === '/api/config') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ confirmationMethod: process.env.ORDER_CONFIRMATION_METHOD === 'link' ? 'link' : 'otp' }));
       } else if (req.method === 'GET' && req.url === '/api/catalogue') {
         const products = await loadCatalogue(requestPage, requestWcPage);
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(products));
@@ -751,6 +935,21 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const body = await readJsonBody(req);
         const ok = verifyOtp(String(body.phone || ''), String(body.code || ''));
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok }));
+      } else if (req.method === 'POST' && req.url === '/api/confirm/request') {
+        const body = await readJsonBody(req);
+        const order = Array.isArray(body.lines) ? { lines: body.lines } : null;
+        const result = await sendConfirmationLink(String(body.phone || ''), order, req);
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+      } else if (req.method === 'GET' && req.url.startsWith('/api/confirm/status?')) {
+        const query = new URL(req.url, 'http://internal');
+        const entry = getConfirmation(query.searchParams.get('token') || '');
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ confirmed: !!entry?.confirmedAt, confirmedAt: entry?.confirmedAt ? new Date(entry.confirmedAt).toISOString() : null }));
+      } else if (req.method === 'POST' && /^\/api\/confirm\/[0-9a-f]{64}$/.test(req.url)) {
+        const token = req.url.split('/')[3];
+        const entry = confirmToken(token);
+        if (!entry) throw badRequest('This confirmation link has expired or is invalid');
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
       } else if (req.method === 'POST' && req.url === '/api/orders') {
         const body = await readJsonBody(req);
         const clientOrderId = body.clientOrderId ? String(body.clientOrderId) : null;
@@ -769,7 +968,9 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
             return;
           }
         }
-        const otpVerifiedAt = consumeOtpVerification(String(body.phone || ''));
+        // Either proof counts: a typed-and-matched OTP, or a tapped confirmation
+        // link -- whichever method this deployment is using (see ORDER_CONFIRMATION_METHOD).
+        const otpVerifiedAt = consumeOtpVerification(String(body.phone || '')) || consumeConfirmation(String(body.phone || ''));
         const orderNumber = await nextOrderNumber();
         const order = { ...body, orderNumber, receivedAt: new Date().toISOString(), otpVerifiedAt };
         let wooOrder = null, wooError = null;

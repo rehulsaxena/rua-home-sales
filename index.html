@@ -23,13 +23,26 @@
 <section id="pageCatalogue" hidden>
 <section><b id="shopHeading"></b><button id="changeShop" type="button" class="linkbtn">Change shop</button></section>
 <section><b>Product catalogue</b><label for="categoryFilter">Category</label><select id="categoryFilter"><option value="">All categories</option></select><label for="search">Find a product</label><input id="search" type="search" placeholder="Search name or SKU"><p id="catalogueStatus" role="status"></p><div id="products"></div></section>
-<section><b>Order summary</b><div id="cart"></div><p id="total"></p><button id="send">Generate OTP</button><div id="otpArea" hidden><p id="hint"></p><input id="otp" inputmode="numeric" placeholder="Enter OTP"><button id="confirm">Confirm order</button></div><p id="status" role="status"></p></section>
+<section><b>Order summary</b><div id="cart"></div><p id="total"></p><button id="send">Generate OTP</button><div id="otpArea" hidden><p id="hint"></p><input id="otp" inputmode="numeric" placeholder="Enter OTP"><p id="linkWaitStatus" role="status" hidden></p><button id="checkConfirm" type="button" class="linkbtn" hidden>Check now</button><button id="confirm">Confirm order</button></div><p id="status" role="status"></p></section>
 <section><b>Confirmed orders (this session)</b><div id="orders"></div></section>
 <section><b>My pending orders (editable until dispatched)</b><button id="refreshMyOrders" type="button" class="linkbtn">Refresh</button><p id="myOrdersStatus" role="status"></p><div id="myOrders"></div></section>
 </section>
 
 </main><script>
-const $=id=>document.getElementById(id), products=new Map(), catalogueRows=new Map();let cart=[],pending=null,orders=[],staffList=[],loggedInStaff=null,currentShop=null,cartLineSeq=1,shopLat=null,shopLng=null;const money=n=>'\u20B9'+n.toFixed(2);
+const $=id=>document.getElementById(id), products=new Map(), catalogueRows=new Map();let cart=[],pending=null,orders=[],staffList=[],loggedInStaff=null,currentShop=null,cartLineSeq=1,shopLat=null,shopLng=null,confirmationMethod='otp',confirmPollTimer=null;const money=n=>'\u20B9'+n.toFixed(2);
+// Which confirmation method this deployment uses: 'otp' (customer reads out a
+// code) or 'link' (customer taps a one-time link themselves, no code shared).
+// Defaults to 'otp' if the lookup fails, so the app still works the same as
+// before this feature existed.
+async function loadConfirmationMethod(){
+  try {
+    const response = await fetch('/api/config');
+    const config = await response.json();
+    confirmationMethod = config.confirmationMethod === 'link' ? 'link' : 'otp';
+  } catch { confirmationMethod = 'otp'; }
+  $('send').textContent = confirmationMethod === 'link' ? 'Send for confirmation' : 'Generate OTP';
+}
+loadConfirmationMethod();
 function showPage(name){
   $('pageLogin').hidden = name !== 'login';
   $('pageShop').hidden = name !== 'shop';
@@ -342,7 +355,56 @@ loadProducts();
 
 $('search').oninput = filterProducts;
 $('categoryFilter').onchange = filterProducts;
-function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textContent='';}
+function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textContent='';stopConfirmPoll();}
+
+// --- Link-mode confirmation: poll until the customer taps the link ---------
+function stopConfirmPoll(){
+  if (confirmPollTimer) { clearInterval(confirmPollTimer); confirmPollTimer = null; }
+}
+
+async function checkConfirmStatus(){
+  if (!pending || !pending.confirmToken) return;
+  try {
+    const response = await fetch('/api/confirm/status?token=' + encodeURIComponent(pending.confirmToken));
+    const result = await response.json();
+    if (result.confirmed) {
+      stopConfirmPoll();
+      $('linkWaitStatus').textContent = 'Customer confirmed — tap Confirm order to finish.';
+      $('confirm').disabled = false;
+    }
+  } catch { /* offline or unreachable -- keep waiting, the manual Check now button still works */ }
+}
+
+function startConfirmPoll(){
+  stopConfirmPoll();
+  confirmPollTimer = setInterval(checkConfirmStatus, 5000);
+}
+
+// Shared by the initial send and the offline retry: opens the confirmation
+// area in whichever shape this deployment uses. In 'otp' mode nothing changes
+// from before -- the customer reads out a code, staff types it in. In 'link'
+// mode there's no code field at all: the Confirm button stays disabled until
+// polling (or a manual Check now tap) sees the customer has tapped their link.
+function openConfirmArea(order){
+  pending = order;
+  $('otp').value = '';
+  $('otpArea').hidden = false;
+  if (confirmationMethod === 'link') {
+    $('otp').hidden = true;
+    $('hint').textContent = 'Confirmation link sent to the customer’s WhatsApp/SMS.';
+    $('linkWaitStatus').hidden = false;
+    $('linkWaitStatus').textContent = 'Waiting for the customer to tap Confirm on their phone…';
+    $('checkConfirm').hidden = false;
+    $('confirm').disabled = true;
+    startConfirmPoll();
+  } else {
+    $('otp').hidden = false;
+    $('hint').textContent = 'Enter the OTP sent to the customer to confirm this order';
+    $('linkWaitStatus').hidden = true;
+    $('checkConfirm').hidden = true;
+    $('confirm').disabled = false;
+  }
+}
   function lines(){return cart.map(c=>{let p=products.get(c.id);return {...c,name:p.name,stock:p.stock,pool:p.stock_pool??p.id,parentId:p.parent_id??null,total:Math.round(c.rate*c.qty*100)/100}})}
   function render(){invalidate();$('cart').replaceChildren();for(const l of lines()){let a=document.createElement('article');a.textContent=l.name+' \u00D7 '+l.qty+' @ '+money(l.rate)+' = '+money(l.total);if(l.stock==null||lines().filter(item=>item.pool===l.pool).reduce((qty,item)=>qty+item.qty,0)>l.stock){let w=document.createElement('p');w.className='warn';w.textContent=l.stock==null?'Stock warning: quantity unavailable':'Stock warning: only '+l.stock+' available across the selected options';a.append(w)}let b=document.createElement('button');b.textContent='Remove';b.onclick=()=>{cart=cart.filter(c=>c.lineId!==l.lineId);render()};a.append(b);$('cart').append(a)}$('total').textContent='Subtotal (tax not configured): '+money(lines().reduce((s,l)=>s+l.total,0))}
 
@@ -417,15 +479,15 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     if (!order) return;
     if (btn) btn.disabled = true; // block a second tap while this retry is in flight
     try {
-      const response = await fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
+      const endpoint = confirmationMethod === 'link' ? '/api/confirm/request' : '/api/otp/send';
+      const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
       if (!response.ok) throw new Error('offline');
+      const result = await response.json();
+      if (confirmationMethod === 'link') order.confirmToken = result.token;
       queue.splice(index, 1);
       localStorage.setItem('rua_pending_orders', JSON.stringify(queue));
       renderPendingSync();
-      pending = order;
-      $('hint').textContent = 'Enter the OTP sent to the customer to confirm this order';
-      $('otp').value = '';
-      $('otpArea').hidden = false;
+      openConfirmArea(order);
     } catch {
       alert('Still offline. Try again once connected.');
     } finally {
@@ -520,21 +582,22 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
     if (!cart.length) return alert('Add at least one product');
     const order = { shop: currentShop.name, phone: currentShop.phone, shopCustomerId: currentShop.customerId, staffId: loggedInStaff.id, staffName: loggedInStaff.name, lines: lines(), clientOrderId: newClientOrderId() };
     const sendBtn = $('send');
+    const endpoint = confirmationMethod === 'link' ? '/api/confirm/request' : '/api/otp/send';
     sendBtn.disabled = true; // block a double-tap from queueing/sending this order twice
     try {
-      // Capture GPS alongside the OTP request (not before/after it) so location
+      // Capture GPS alongside the send request (not before/after it) so location
       // doesn't add extra wait on top of the network call -- and so it's still
       // attached even if the order ends up queued offline.
       const [response, loc] = await Promise.all([
-        fetch('/api/otp/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) }).then(r => ({ ok: r.ok })).catch(() => ({ ok: false })),
+        fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) })
+          .then(async r => ({ ok: r.ok, body: r.ok ? await r.json().catch(() => ({})) : null }))
+          .catch(() => ({ ok: false, body: null })),
         getCurrentLocation(8000),
       ]);
       if (loc) { order.latitude = loc.latitude; order.longitude = loc.longitude; }
       if (!response.ok) throw new Error('send failed');
-      pending = order;
-      $('hint').textContent = 'OTP sent to the customer mobile';
-      $('otp').value = '';
-      $('otpArea').hidden = false;
+      if (confirmationMethod === 'link') order.confirmToken = response.body.token;
+      openConfirmArea(order);
       $('status').textContent = '';
     } catch {
       if (isDuplicateQueued(order) && !confirm('An order for this shop with the same items is already waiting to sync. Add this as a separate order anyway?')) {
@@ -547,6 +610,8 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
       sendBtn.disabled = false;
     }
   };
+
+  $('checkConfirm').onclick = checkConfirmStatus;
 
   $('confirm').onclick = async () => {
     if (!pending) return;
@@ -566,9 +631,15 @@ function invalidate(){pending=null;$('otpArea').hidden=true;$('status').textCont
           if (synced && synced.customerId) pending.shopCustomerId = synced.customerId;
         }
       }
-      const response = await fetch('/api/otp/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: pending.phone, code: $('otp').value }) });
-      const result = await response.json();
-      if (!response.ok || !result.ok) { $('status').textContent = 'Incorrect or expired OTP'; return; }
+      // In 'otp' mode the code the customer read out is checked here. In 'link'
+      // mode there's no code to check client-side -- the server already knows
+      // whether the customer tapped their confirmation link (that's what gated
+      // this button becoming enabled), so /api/orders itself looks up that proof.
+      if (confirmationMethod !== 'link') {
+        const response = await fetch('/api/otp/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: pending.phone, code: $('otp').value }) });
+        const result = await response.json();
+        if (!response.ok || !result.ok) { $('status').textContent = 'Incorrect or expired OTP'; return; }
+      }
       const saved = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pending) });
       const savedOrder = await saved.json();
       orders.push(pending);
@@ -590,11 +661,11 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     const card = document.createElement('article');
     card.style.cssText = 'border:1px solid #ddd;border-radius:8px;padding:10px;margin-bottom:10px';
     const title = document.createElement('b');
-    title.textContent = order.orderNumber + ' â ' + order.shop;
+    title.textContent = order.orderNumber + ' — ' + order.shop;
     const meta = document.createElement('p');
     meta.className = 'busy';
     meta.style.margin = '4px 0 10px';
-    meta.textContent = new Date(order.dateCreated).toLocaleString() + ' Â· Total: ' + money(Number(order.total));
+    meta.textContent = new Date(order.dateCreated).toLocaleString() + ' · Total: ' + money(Number(order.total));
     card.append(title, meta);
 
     let editLines = order.lineItems.map(li => ({ id: li.variationId || li.productId, parentId: li.variationId ? li.productId : null, name: li.name, qty: li.quantity, total: Number(li.total) }));
@@ -624,7 +695,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
         row.append(nameSpan, qtyInput, priceInput, removeBtn);
         linesBox.append(row);
       }
-      if (!editLines.length) { const p = document.createElement('p'); p.className = 'warn'; p.textContent = 'No items left â use Cancel order instead of saving an empty order.'; linesBox.append(p); }
+      if (!editLines.length) { const p = document.createElement('p'); p.className = 'warn'; p.textContent = 'No items left — use Cancel order instead of saving an empty order.'; linesBox.append(p); }
     }
     renderLines();
 
@@ -632,7 +703,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     addRow.style.cssText = 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap';
     const addSelect = document.createElement('select');
     addSelect.style.cssText = 'flex:1;min-width:160px';
-    addSelect.add(new Option('Add a productâ¦', ''));
+    addSelect.add(new Option('Add a product…', ''));
     for (const [id, p] of products) addSelect.add(new Option(p.name, id));
     const addBtn = document.createElement('button');
     addBtn.type = 'button'; addBtn.textContent = 'Add item'; addBtn.style.cssText = 'width:auto;flex:none;margin-top:0';
@@ -657,8 +728,8 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
     cardStatus.setAttribute('role', 'status');
 
     saveBtn.onclick = async () => {
-      if (!editLines.length) { cardStatus.textContent = 'Order must have at least one item â use Cancel order instead'; cardStatus.className = 'warn'; return; }
-      saveBtn.disabled = true; cardStatus.textContent = 'Savingâ¦'; cardStatus.className = 'busy';
+      if (!editLines.length) { cardStatus.textContent = 'Order must have at least one item — use Cancel order instead'; cardStatus.className = 'warn'; return; }
+      saveBtn.disabled = true; cardStatus.textContent = 'Saving…'; cardStatus.className = 'busy';
       try {
         const response = await fetch('/api/orders/' + order.id, {
           method: 'PUT',
@@ -677,7 +748,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
 
     cancelBtn.onclick = async () => {
       if (!confirm('Cancel order ' + order.orderNumber + '? This cannot be undone from here.')) return;
-      cancelBtn.disabled = true; saveBtn.disabled = true; cardStatus.textContent = 'Cancellingâ¦'; cardStatus.className = 'busy';
+      cancelBtn.disabled = true; saveBtn.disabled = true; cardStatus.textContent = 'Cancelling…'; cardStatus.className = 'busy';
       try {
         const response = await fetch('/api/orders/' + order.id + '?staffId=' + loggedInStaff.id, { method: 'DELETE' });
         const result = await response.json();
@@ -698,7 +769,7 @@ $('status').textContent = 'Order confirmed' + (savedOrder.warning ? ' (' + saved
   async function loadMyOrders() {
     if (!loggedInStaff) return;
     const status = $('myOrdersStatus');
-    status.textContent = 'Loading your pending ordersâ¦';
+    status.textContent = 'Loading your pending orders…';
     status.className = 'busy';
     try {
       const response = await fetch('/api/my-orders?staffId=' + loggedInStaff.id);
