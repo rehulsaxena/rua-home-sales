@@ -479,7 +479,7 @@ function openConfirmArea(order){
     box.querySelectorAll('article').forEach(a => a.remove());
     queue.forEach((order, index) => {
       const a = document.createElement('article');
-      a.textContent = order.shop + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' waiting to sync';
+      a.textContent = order.shop + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' waiting to sync' + (order.confirmationMethod === 'po' ? ' (signed PO attached)' : '');
       const b = document.createElement('button');
       b.textContent = 'Retry sync';
       b.onclick = () => retrySync(index, b);
@@ -488,12 +488,73 @@ function openConfirmArea(order){
     });
   }
 
+  // Shared by the direct-submit success path and the queued/background-sync
+  // path below: adds the order to the session list and refreshes "my orders",
+  // without touching the cart or file input (the background path may run
+  // while the staff member is already building a different order).
+  function finishPoOrderSaved(order, result){
+    orders.push(order);
+    let a = document.createElement('article');
+    a.textContent = (result.orderNumber || ('RH-' + orders.length)) + ' ' + order.shop + ' ' + order.staffName + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' (PO pending manager approval)';
+    $('orders').prepend(a);
+    $('status').textContent = 'Order saved — pending manager approval' + (result.warning ? ' (' + result.warning + ')' : '');
+    loadMyOrders();
+  }
+
+  // Syncs one queued signed-PO order (base64 photo included) straight to
+  // /api/orders -- unlike OTP/link orders there's no customer-facing step in
+  // between, so this can run unattended the moment connectivity returns.
+  // Returns the server result on success, or null if still unreachable/failed
+  // (left in the queue either way for the next attempt).
+  // Returns { synced: true } on success, or { synced: false, error? } --
+  // error is set only for a real server-side rejection (so a manual retry can
+  // show the actual reason instead of a misleading "still offline"); it's left
+  // unset for a network failure, where there's nothing more specific to say.
+  async function syncPendingPoOrder(index){
+    const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
+    const order = queue[index];
+    if (!order) return { synced: false };
+    let response;
+    try {
+      response = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(order) });
+    } catch {
+      return { synced: false };
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) return { synced: false, error: result.error || 'Could not save order' };
+    queue.splice(index, 1);
+    localStorage.setItem('rua_pending_orders', JSON.stringify(queue));
+    renderPendingSync();
+    finishPoOrderSaved(order, result);
+    return { synced: true };
+  }
+
+  // Re-reads the queue and re-finds the next PO order each pass (rather than
+  // a plain forEach over a snapshot) so splicing out a synced order doesn't
+  // shift indices out from under the loop.
+  async function syncAllPendingPoOrders(){
+    for (;;) {
+      const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
+      const index = queue.findIndex(o => o.confirmationMethod === 'po');
+      if (index === -1) return;
+      const { synced } = await syncPendingPoOrder(index);
+      if (!synced) return; // offline, or a real error -- stop and leave it queued for a manual retry
+    }
+  }
+
   async function retrySync(index, btn){
     const queue = JSON.parse(localStorage.getItem('rua_pending_orders') || '[]');
     const order = queue[index];
     if (!order) return;
     if (btn) btn.disabled = true; // block a second tap while this retry is in flight
     try {
+      // A queued signed-PO order has no OTP/link round-trip to resume -- it's
+      // a single POST straight to /api/orders, same as syncAllPendingPoOrders.
+      if (order.confirmationMethod === 'po') {
+        const { synced, error } = await syncPendingPoOrder(index);
+        if (!synced) alert(error || 'Still offline. Try again once connected.');
+        return;
+      }
       const endpoint = confirmationMethod === 'link' ? '/api/confirm/request' : '/api/otp/send';
       const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: order.phone, lines: order.lines }) });
       if (!response.ok) throw new Error('offline');
@@ -510,6 +571,10 @@ function openConfirmArea(order){
     }
   }
   renderPendingSync();
+  // Any signed-PO orders left queued from a previous offline session sync
+  // automatically as soon as the app loads with connectivity -- no customer
+  // step is waiting on them, unlike OTP/link orders.
+  syncAllPendingPoOrders();
 
   // Offline company (shop) details -- same idea as offline orders above: if
   // /api/shop can't be reached, keep the entered details locally under a
@@ -589,6 +654,7 @@ function openConfirmArea(order){
   window.addEventListener('online', () => {
     const queue = JSON.parse(localStorage.getItem('rua_pending_shops') || '[]');
     queue.forEach((_, index) => syncPendingShop(index));
+    syncAllPendingPoOrders();
   });
 
   // Signed-PO path: no OTP/link round-trip at all -- the photo itself is the
@@ -611,20 +677,34 @@ function openConfirmArea(order){
       ]);
       const order = { shop: currentShop.name, phone: currentShop.phone, shopCustomerId: currentShop.customerId, staffId: loggedInStaff.id, staffName: loggedInStaff.name, lines: lines(), clientOrderId: newClientOrderId(), confirmationMethod: 'po', poPhoto };
       if (loc) { order.latitude = loc.latitude; order.longitude = loc.longitude; }
-      const saved = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(order) });
-      const result = await saved.json().catch(() => ({}));
-      if (!saved.ok) throw new Error(result.error || 'Could not save order');
-      orders.push(order);
-      let a = document.createElement('article');
-      a.textContent = (result.orderNumber || ('RH-' + orders.length)) + ' ' + order.shop + ' ' + order.staffName + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' (PO pending manager approval)';
-      $('orders').prepend(a);
+      let response;
+      try {
+        response = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(order) });
+      } catch {
+        // No connection -- the photo is already captured and resized to a data
+        // URL, so queue the whole order (photo included) the same way offline
+        // OTP/link orders are queued. syncAllPendingPoOrders (called on load
+        // and on the 'online' event) picks it up and finishes the save without
+        // the staff member needing to tap "Retry sync" themselves.
+        if (isDuplicateQueued(order) && !confirm('An order for this shop with the same items is already waiting to sync. Add this as a separate order anyway?')) {
+          $('status').textContent = 'Not queued -- it matches an order already waiting to sync.';
+        } else {
+          queueOfflineOrder(order);
+          cart = [];
+          render();
+          $('poPhoto').value = '';
+          $('status').textContent = 'No connection. Order with PO photo queued and will sync once online.';
+        }
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Could not save order');
+      finishPoOrderSaved(order, result);
       cart = [];
       render();
       $('poPhoto').value = '';
-      $('status').textContent = 'Order saved — pending manager approval' + (result.warning ? ' (' + result.warning + ')' : '');
-      loadMyOrders();
     } catch (err) {
-      $('status').textContent = err.message || 'Could not reach the server. Try again once connected.';
+      $('status').textContent = err.message || 'Could not save order';
     } finally {
       sendBtn.disabled = false;
     }
