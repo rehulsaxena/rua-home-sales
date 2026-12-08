@@ -124,10 +124,23 @@ async function fetchRuaOrders(status) {
       lineItems: (o.line_items || []).map(li => ({ name: li.name, quantity: li.quantity, total: li.total })),
       orderLatitude: metaValue(o, 'rua_order_latitude') || null,
       orderLongitude: metaValue(o, 'rua_order_longitude') || null,
+      poUrl: metaValue(o, 'rua_po_url') || null,
+      poPendingApproval: metaValue(o, 'rua_po_pending_approval') === 'yes',
+      poApprovedBy: metaValue(o, 'rua_po_approved_by') || null,
+      poApprovedAt: metaValue(o, 'rua_po_approved_at') || null,
     }));
 }
 
+// Signed-PO orders are a hard gate, not just a flag for managers to notice:
+// nothing can move one of these out of 'processing' -- cancelling included --
+// until approvePoOrder below has cleared rua_po_pending_approval. That needs
+// an extra read of the order's current meta first, which ordinary (non-PO)
+// status changes don't pay for.
 async function updateWooOrderStatus(id, status) {
+  const current = await fetchWooOrderRaw(id);
+  if (metaValue(current, 'rua_po_pending_approval') === 'yes') {
+    throw conflict('This order has a signed PO pending manager approval -- approve it before changing its status.');
+  }
   const auth = wcAuthHeader();
   const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders/' + encodeURIComponent(id), {
     method: 'PUT',
@@ -138,6 +151,35 @@ async function updateWooOrderStatus(id, status) {
   if (!response.ok) {
     const text = await response.text().catch(() => '');
     throw new Error('WooCommerce order update failed: HTTP ' + response.status + ' ' + text.slice(0, 300));
+  }
+  return response.json();
+}
+
+// Clears the PO approval gate so the order can then be dispatched through the
+// normal status flow. managerName is whoever is logged into the Orders screen
+// (see orders.html) -- recorded as an audit trail, same idea as staffName on
+// the order itself.
+async function approvePoOrder(id, managerName) {
+  const original = await fetchWooOrderRaw(id);
+  if (!metaValue(original, 'rua_po_url')) throw badRequest('This order has no signed PO attached');
+  const auth = wcAuthHeader();
+  const approvedAt = new Date().toISOString();
+  const response = await fetch('https://ruahome.in/wp-json/wc/v3/orders/' + encodeURIComponent(id), {
+    method: 'PUT',
+    headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      customer_note: (original.customer_note || '') + '\n\nSigned PO approved for dispatch by ' + managerName + ' at ' + approvedAt + '.',
+      meta_data: [
+        { key: 'rua_po_pending_approval', value: '' },
+        { key: 'rua_po_approved_by', value: managerName },
+        { key: 'rua_po_approved_at', value: approvedAt },
+      ],
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error('PO approval failed: HTTP ' + response.status + ' ' + text.slice(0, 300));
   }
   return response.json();
 }
@@ -672,6 +714,12 @@ async function createWooOrder(order) {
   const lat = Number(order.latitude), lng = Number(order.longitude);
   const hasLocation = validCoord(lat, lng);
   const locationNote = hasLocation ? ' Submitted near https://maps.google.com/?q=' + lat + ',' + lng + '.' : '';
+  // Signed-PO orders carry no customer OTP/link proof at all -- the uploaded
+  // photo is the proof instead, so the note and meta reflect that rather than
+  // claiming "no OTP verification record found" as if something were missing.
+  const confirmationNote = order.useSignedPo
+    ? ' Signed PO photo attached -- pending manager approval before dispatch.'
+    : (order.otpVerifiedAt ? '. Customer OTP verified at ' + order.otpVerifiedAt + ' for ' + (order.phone || 'the mobile number on file') + '.' : ' -- NOTE: no OTP verification record found for this order.');
   const payload = {
     status: 'processing',
     payment_method: 'rua-sales-app',
@@ -679,7 +727,7 @@ async function createWooOrder(order) {
     set_paid: false,
     billing: { first_name: order.shop || 'Wholesale customer', phone: order.phone || '' },
     line_items: lineItems,
-    customer_note: 'Order ' + (order.orderNumber || '') + ' booked via RUA Sales App by ' + (order.staffName || ('staff #' + order.staffId)) + (order.otpVerifiedAt ? '. Customer OTP verified at ' + order.otpVerifiedAt + ' for ' + (order.phone || 'the mobile number on file') + '.' : ' -- NOTE: no OTP verification record found for this order.') + locationNote,
+    customer_note: 'Order ' + (order.orderNumber || '') + ' booked via RUA Sales App by ' + (order.staffName || ('staff #' + order.staffId)) + confirmationNote + locationNote,
     meta_data: [
       { key: 'rua_order_number', value: order.orderNumber ?? '' },
       { key: 'rua_staff_id', value: String(order.staffId ?? '') },
@@ -690,6 +738,10 @@ async function createWooOrder(order) {
       { key: 'rua_client_order_id', value: order.clientOrderId ?? '' },
       { key: 'rua_order_latitude', value: hasLocation ? String(lat) : '' },
       { key: 'rua_order_longitude', value: hasLocation ? String(lng) : '' },
+      { key: 'rua_po_url', value: order.poUrl ?? '' },
+      // 'yes' gates dispatch (see updateWooOrderStatus) until a manager calls
+      // the approve-po endpoint, which clears this back to ''.
+      { key: 'rua_po_pending_approval', value: order.useSignedPo ? 'yes' : '' },
       ],
   };
   if (order.shopCustomerId) payload.customer_id = order.shopCustomerId;
@@ -829,6 +881,7 @@ async function fetchMyOrders(staffId) {
       status: o.status,
       dateCreated: o.date_created,
       total: o.total,
+      poPendingApproval: metaValue(o, 'rua_po_pending_approval') === 'yes',
       lineItems: (o.line_items || []).map(li => ({
         productId: li.product_id,
         variationId: li.variation_id || null,
@@ -895,6 +948,13 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const id = req.url.split('/')[3];
         const body = await readJsonBody(req);
         const updated = await updateWooOrderStatus(id, String(body.status || ''));
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, status: updated.status }));
+      } else if (req.method === 'POST' && /^\/api\/orders\/\d+\/approve-po$/.test(req.url)) {
+        const id = req.url.split('/')[3];
+        const body = await readJsonBody(req);
+        const managerName = String(body.managerName || '').trim();
+        if (!managerName) throw badRequest('managerName is required');
+        const updated = await approvePoOrder(id, managerName);
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, status: updated.status }));
       } else if (req.method === 'GET' && req.url.startsWith('/api/my-orders?')) {
         const query = new URL(req.url, 'http://internal');
@@ -982,11 +1042,21 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
             return;
           }
         }
-        // Either proof counts: a typed-and-matched OTP, or a tapped confirmation
-        // link -- whichever method this deployment is using (see ORDER_CONFIRMATION_METHOD).
-        const otpVerifiedAt = consumeOtpVerification(String(body.phone || '')) || consumeConfirmation(String(body.phone || ''));
+        // Three ways an order can carry proof it's genuine: a typed-and-matched
+        // OTP, a tapped confirmation link, or (useSignedPo) a photo of a signed
+        // & sealed PO -- the last one skips customer verification entirely and
+        // is checked by a manager instead (see approvePoOrder), so it carries
+        // no otpVerifiedAt at all.
+        const useSignedPo = body.confirmationMethod === 'po';
+        const otpVerifiedAt = useSignedPo ? null : (consumeOtpVerification(String(body.phone || '')) || consumeConfirmation(String(body.phone || '')));
         const orderNumber = await nextOrderNumber();
-        const order = { ...body, orderNumber, receivedAt: new Date().toISOString(), otpVerifiedAt };
+        let poUrl = null;
+        if (useSignedPo) {
+          if (!body.poPhoto) throw badRequest('Attach a photo of the signed PO');
+          poUrl = await uploadShopPhoto(body.poPhoto, 'po-' + orderNumber);
+        }
+        const order = { ...body, orderNumber, receivedAt: new Date().toISOString(), otpVerifiedAt, useSignedPo, poUrl };
+        delete order.poPhoto; // the base64 image itself never needs to sit in orders.json -- poUrl is the lasting record
         let wooOrder = null, wooError = null;
         try { wooOrder = await createWooOrder(order); }
         catch (err) { wooError = err.message; console.error('WooCommerce order error:', err); }

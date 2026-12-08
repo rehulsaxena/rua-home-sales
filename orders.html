@@ -102,8 +102,13 @@ function renderOrder(o) {
   const title = document.createElement('b');
   title.textContent = o.orderNumber + ' — ' + (o.shop || 'Unknown shop');
   const tag = document.createElement('span');
-  tag.className = 'tag ' + (o.otpVerifiedAt ? 'tag-ok' : 'tag-warn');
-  tag.textContent = o.otpVerifiedAt ? 'OTP verified' : 'No OTP record';
+  if (o.poUrl) {
+    tag.className = 'tag ' + (o.poPendingApproval ? 'tag-warn' : 'tag-ok');
+    tag.textContent = o.poPendingApproval ? 'PO pending approval' : 'PO approved';
+  } else {
+    tag.className = 'tag ' + (o.otpVerifiedAt ? 'tag-ok' : 'tag-warn');
+    tag.textContent = o.otpVerifiedAt ? 'OTP verified' : 'No OTP record';
+  }
   row.append(title, tag);
   article.append(row);
 
@@ -116,6 +121,48 @@ function renderOrder(o) {
   items.className = 'items';
   items.textContent = (o.lineItems || []).map(li => li.name + ' x' + li.quantity).join(', ') + ' — Total: ' + money(o.total);
   article.append(items);
+
+  if (o.poUrl) {
+    const poRow = document.createElement('div');
+    poRow.className = 'items';
+    const link = document.createElement('a');
+    link.href = o.poUrl;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'View signed PO';
+    poRow.append(link);
+    if (o.poApprovedBy) {
+      poRow.append(document.createTextNode(' — approved by ' + o.poApprovedBy + (o.poApprovedAt ? ' at ' + new Date(o.poApprovedAt).toLocaleString('en-IN') : '')));
+    }
+    article.append(poRow);
+
+    if (o.poPendingApproval) {
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.textContent = 'Approve PO for dispatch';
+      const approveNote = document.createElement('p');
+      approveNote.setAttribute('role', 'status');
+      approveBtn.onclick = async () => {
+        approveBtn.disabled = true;
+        approveNote.textContent = 'Approving…'; approveNote.className = 'busy';
+        try {
+          const response = await fetch('/api/orders/' + o.id + '/approve-po', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ managerName: loggedInManager.name }),
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(result.error || 'approval failed');
+          approveNote.textContent = '✓ Approved — ready to dispatch'; approveNote.className = 'ok';
+          loadOrders();
+        } catch (err) {
+          approveNote.textContent = '✗ Could not approve: ' + err.message; approveNote.className = 'warn';
+          approveBtn.disabled = false;
+        }
+      };
+      article.append(approveBtn, approveNote);
+    }
+  }
 
   if (o.orderLatitude && o.orderLongitude) {
     const loc = document.createElement('div');
@@ -149,7 +196,8 @@ function renderOrder(o) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: select.value }),
       });
-      if (!response.ok) throw new Error('update failed');
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'update failed');
       note.textContent = '✓ Updated'; note.className = 'ok';
     } catch (err) {
       note.textContent = '✗ Could not update: ' + err.message; note.className = 'warn';

@@ -23,7 +23,10 @@
 <section id="pageCatalogue" hidden>
 <section><b id="shopHeading"></b><button id="changeShop" type="button" class="linkbtn">Change shop</button></section>
 <section><b>Product catalogue</b><label for="categoryFilter">Category</label><select id="categoryFilter"><option value="">All categories</option></select><label for="search">Find a product</label><input id="search" type="search" placeholder="Search name or SKU"><p id="catalogueStatus" role="status"></p><div id="products"></div></section>
-<section><b>Order summary</b><div id="cart"></div><p id="total"></p><button id="send">Generate OTP</button><div id="otpArea" hidden><p id="hint"></p><input id="otp" inputmode="numeric" placeholder="Enter OTP"><p id="linkWaitStatus" role="status" hidden></p><button id="checkConfirm" type="button" class="linkbtn" hidden>Check now</button><button id="confirm">Confirm order</button></div><p id="status" role="status"></p></section>
+<section><b>Order summary</b><div id="cart"></div><p id="total"></p>
+<label><input id="usePo" type="checkbox" style="width:auto;display:inline-block;vertical-align:middle;margin-right:6px">Confirm with a signed &amp; sealed PO instead of OTP/link</label>
+<div id="poUploadArea" hidden><label>Signed PO photo</label><input id="poPhoto" type="file" accept="image/*" capture="environment"><p><small>This order will be saved right away and held for a manager to approve before dispatch &#8212; no customer OTP or link needed.</small></p></div>
+<button id="send">Generate OTP</button><div id="otpArea" hidden><p id="hint"></p><input id="otp" inputmode="numeric" placeholder="Enter OTP"><p id="linkWaitStatus" role="status" hidden></p><button id="checkConfirm" type="button" class="linkbtn" hidden>Check now</button><button id="confirm">Confirm order</button></div><p id="status" role="status"></p></section>
 <section><b>Confirmed orders (this session)</b><div id="orders"></div></section>
 <section><b>My pending orders (editable until dispatched)</b><button id="refreshMyOrders" type="button" class="linkbtn">Refresh</button><p id="myOrdersStatus" role="status"></p><div id="myOrders"></div></section>
 </section>
@@ -40,9 +43,21 @@ async function loadConfirmationMethod(){
     const config = await response.json();
     confirmationMethod = config.confirmationMethod === 'link' ? 'link' : 'otp';
   } catch { confirmationMethod = 'otp'; }
-  $('send').textContent = confirmationMethod === 'link' ? 'Send for confirmation' : 'Generate OTP';
+  updateSendButtonText();
 }
 loadConfirmationMethod();
+
+// The signed-PO route is a separate, staff-chosen alternative to OTP/link --
+// picking it skips customer verification entirely and instead saves the order
+// straight away, held for a manager to approve (see the approve-po endpoint)
+// before it can be dispatched.
+function updateSendButtonText(){
+  $('send').textContent = $('usePo').checked ? 'Save order (pending PO approval)' : (confirmationMethod === 'link' ? 'Send for confirmation' : 'Generate OTP');
+}
+$('usePo').onchange = () => {
+  $('poUploadArea').hidden = !$('usePo').checked;
+  updateSendButtonText();
+};
 function showPage(name){
   $('pageLogin').hidden = name !== 'login';
   $('pageShop').hidden = name !== 'shop';
@@ -576,7 +591,47 @@ function openConfirmArea(order){
     queue.forEach((_, index) => syncPendingShop(index));
   });
 
+  // Signed-PO path: no OTP/link round-trip at all -- the photo itself is the
+  // proof, so the order is created immediately and just starts out flagged
+  // for a manager to approve (via /api/orders/:id/approve-po) before it can
+  // be dispatched. Kept separate from the $('send') handler below rather than
+  // folding it in, since nothing else there (openConfirmArea, polling, the
+  // otpArea UI) applies to this path.
+  async function submitPoOrder(){
+    if (!loggedInStaff) return alert('Log in first');
+    if (!currentShop) return alert('Enter shop details first');
+    if (!cart.length) return alert('Add at least one product');
+    if (!$('poPhoto').files[0]) return alert('Attach a photo of the signed & sealed PO first');
+    const sendBtn = $('send');
+    sendBtn.disabled = true;
+    try {
+      const [poPhoto, loc] = await Promise.all([
+        resizeImageToDataUrl($('poPhoto').files[0], 1600, 0.75),
+        getCurrentLocation(8000),
+      ]);
+      const order = { shop: currentShop.name, phone: currentShop.phone, shopCustomerId: currentShop.customerId, staffId: loggedInStaff.id, staffName: loggedInStaff.name, lines: lines(), clientOrderId: newClientOrderId(), confirmationMethod: 'po', poPhoto };
+      if (loc) { order.latitude = loc.latitude; order.longitude = loc.longitude; }
+      const saved = await fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(order) });
+      const result = await saved.json().catch(() => ({}));
+      if (!saved.ok) throw new Error(result.error || 'Could not save order');
+      orders.push(order);
+      let a = document.createElement('article');
+      a.textContent = (result.orderNumber || ('RH-' + orders.length)) + ' ' + order.shop + ' ' + order.staffName + ' ' + money(order.lines.reduce((s,l)=>s+l.total,0)) + ' (PO pending manager approval)';
+      $('orders').prepend(a);
+      cart = [];
+      render();
+      $('poPhoto').value = '';
+      $('status').textContent = 'Order saved — pending manager approval' + (result.warning ? ' (' + result.warning + ')' : '');
+      loadMyOrders();
+    } catch (err) {
+      $('status').textContent = err.message || 'Could not reach the server. Try again once connected.';
+    } finally {
+      sendBtn.disabled = false;
+    }
+  }
+
   $('send').onclick = async () => {
+    if ($('usePo').checked) return submitPoOrder();
     if (!loggedInStaff) return alert('Log in first');
     if (!currentShop) return alert('Enter shop details first');
     if (!cart.length) return alert('Add at least one product');
