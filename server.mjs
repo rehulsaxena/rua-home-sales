@@ -435,17 +435,19 @@ function publicBaseUrl(req) {
   return 'https://' + host;
 }
 
-async function sendConfirmationLinkViaInterakt(phone, link) {
+async function sendConfirmationLinkViaInterakt(phone, token) {
   const { INTERAKT_API_KEY, INTERAKT_WA_LINK_TEMPLATE_NAME, INTERAKT_WA_LANGUAGE_CODE } = process.env;
   if (!INTERAKT_API_KEY) throw new Error('Interakt credentials missing: set INTERAKT_API_KEY');
   if (!INTERAKT_WA_LINK_TEMPLATE_NAME) {
     throw new Error('Interakt credentials missing: set INTERAKT_WA_LINK_TEMPLATE_NAME (the Utility template carrying the confirmation link)');
   }
   const { countryCode, phoneNumber } = splitIndianMobile(phone);
-  // The link template's URL button carries a dynamic suffix (just the token),
-  // appended to the button's own configured base URL on Meta's side -- so the
-  // button value sent here is the token/suffix, not the full link.
-  const token = link.split('/').pop();
+  // The approved WhatsApp template's URL button carries a dynamic suffix --
+  // just the token -- appended to the button's own base URL (.../confirm/)
+  // on Meta's side, so the button value sent here is the bare token, not a
+  // full link. This is the path-based form (Meta has no equivalent of
+  // Airtel DLT's "must end in ?" rule), kept separate from the query-string
+  // link used for SMS below.
   await sendInteraktTemplate(INTERAKT_API_KEY, countryCode, phoneNumber, {
     name: INTERAKT_WA_LINK_TEMPLATE_NAME,
     languageCode: INTERAKT_WA_LANGUAGE_CODE || 'en',
@@ -481,17 +483,20 @@ async function sendConfirmationLinkViaMsg91(phone, link) {
 
 async function sendConfirmationLink(phone, order, req) {
   const token = createConfirmationToken(phone, order);
-  const link = publicBaseUrl(req) + '/confirm/' + token;
+  // Query-string form (/confirm?t=<token>), not a path segment -- Airtel's DLT
+  // "Dynamic URL" whitelisting requires the fixed part of the link to end in
+  // '?', so this is the form that can actually be registered and sent as SMS.
+  const link = publicBaseUrl(req) + '/confirm?t=' + token;
   const provider = process.env.CONFIRMATION_PROVIDER;
   if (!provider || provider === 'console') {
     console.error('SIMULATED confirmation link for', phone, ':', link);
     return { token, simulated: true, link };
   }
   if (provider === 'msg91') { await sendConfirmationLinkViaMsg91(phone, link); return { token }; }
-  if (provider === 'interakt') { await sendConfirmationLinkViaInterakt(phone, link); return { token }; }
+  if (provider === 'interakt') { await sendConfirmationLinkViaInterakt(phone, token); return { token }; }
   if (provider === 'both') {
     const [wa, sms] = await Promise.allSettled([
-      sendConfirmationLinkViaInterakt(phone, link),
+      sendConfirmationLinkViaInterakt(phone, token),
       sendConfirmationLinkViaMsg91(phone, link),
     ]);
     const sentOn = [];
@@ -860,7 +865,16 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(await readFile(new URL('./orders.html', import.meta.url)));
       } else if (req.method === 'GET' && /^\/confirm\/[0-9a-f]{64}$/.test(req.url)) {
+        // Path form, e.g. /confirm/<token> -- used by the WhatsApp template's
+        // dynamic URL button (Meta appends the token after the base URL).
         const token = req.url.split('/')[2];
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderConfirmPage(token, getConfirmation(token)));
+      } else if (req.method === 'GET' && req.url.startsWith('/confirm?')) {
+        // Query-string form, e.g. /confirm?t=<token> -- used by the SMS link,
+        // since Airtel's DLT "Dynamic URL" whitelisting requires the fixed
+        // part of the URL to end in '?' rather than carry a path segment.
+        const token = new URL(req.url, 'http://internal').searchParams.get('t') || '';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(renderConfirmPage(token, getConfirmation(token)));
       } else if (req.method === 'GET' && req.url === '/api/config') {
