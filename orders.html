@@ -166,12 +166,12 @@ function renderOrder(o) {
 
   const docsRow = document.createElement('div');
   docsRow.className = 'items';
-  const invoiceLink = document.createElement('a');
-  invoiceLink.href = '/invoice/' + o.id;
-  invoiceLink.target = '_blank';
-  invoiceLink.rel = 'noopener';
-  invoiceLink.textContent = 'View invoice';
-  docsRow.append(invoiceLink, document.createTextNode(' \u00b7 '));
+  const orderLink = document.createElement('a');
+  orderLink.href = '/order/' + o.id;
+  orderLink.target = '_blank';
+  orderLink.rel = 'noopener';
+  orderLink.textContent = 'View order';
+  docsRow.append(orderLink, document.createTextNode(' \u00b7 '));
   const docsBtn = document.createElement('button');
   docsBtn.type = 'button';
   docsBtn.className = 'linkbtn';

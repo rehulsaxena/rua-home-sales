@@ -471,13 +471,15 @@ function renderConfirmPage(token, entry) {
     '</script></main></html>';
 }
 
-// Printable invoice for a dispatched order -- opened from the Orders screen
-// (orders.html) so admin/dispatch staff have something to hand over or file
-// without needing wp-admin access. Built straight from the WooCommerce order
-// (no separate invoice records to keep in sync); the shop's GST number is a
+// Printable order summary for a dispatched order -- opened from the Orders
+// screen (orders.html) so admin/dispatch staff have something to hand over or
+// file without needing wp-admin access. This is NOT the invoice -- invoices
+// are generated separately -- it's just the order details (shop, items,
+// total) in a print-friendly page. Built straight from the WooCommerce order
+// (no separate records to keep in sync); the shop's GST number is a
 // best-effort lookup by billing phone and is simply omitted if it fails or
-// isn't on file, since the invoice should still render either way.
-function renderInvoiceHtml(order, shop) {
+// isn't on file, since the page should still render either way.
+function renderOrderHtml(order, shop) {
   const metaValue = (key) => order.meta_data?.find(m => m.key === key)?.value || '';
   const orderNumber = metaValue('rua_order_number') || ('#' + order.id);
   const shopName = metaValue('rua_shop') || order.billing?.first_name || '';
@@ -489,7 +491,7 @@ function renderInvoiceHtml(order, shop) {
     '</td><td style="text-align:right">₹' + Number(li.total).toFixed(2) + '</td></tr>'
   ).join('');
   return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>Invoice ' + escapeHtml(orderNumber) + ' — RUA HOME</title>' +
+    '<title>Order ' + escapeHtml(orderNumber) + ' — RUA HOME</title>' +
     '<style>body{font:15px system-ui;color:#111;margin:0}main{max-width:640px;margin:auto;padding:24px}' +
     'header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #111;padding-bottom:12px;margin-bottom:16px}' +
     'h1{font-size:20px;margin:0}table{width:100%;border-collapse:collapse;margin:16px 0}' +
@@ -499,9 +501,9 @@ function renderInvoiceHtml(order, shop) {
     '@media print{#printBtn{display:none}}</style>' +
     '<main><header><div><h1>RUA HOME</h1><div class="muted">ruahome.in</div></div>' +
     '<div><button id="printBtn" type="button" onclick="window.print()">Print / Save as PDF</button></div></header>' +
-    '<p><b>Invoice for order ' + escapeHtml(orderNumber) + '</b><br>' +
+    '<p><b>Order ' + escapeHtml(orderNumber) + '</b><br>' +
     'Date: ' + new Date(order.date_created).toLocaleString('en-IN') + '<br>Status: ' + escapeHtml(order.status) + '</p>' +
-    '<p><b>Billed to</b><br>' + escapeHtml(shopName) +
+    '<p><b>Store</b><br>' + escapeHtml(shopName) +
     (address ? '<br>' + escapeHtml(address) : '') +
     (phone ? '<br>' + escapeHtml(phone) : '') +
     (gst ? '<br>GSTIN: ' + escapeHtml(gst) : '') + '</p>' +
@@ -970,12 +972,12 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const token = new URL(req.url, 'http://internal').searchParams.get('t') || '';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(renderConfirmPage(token, getConfirmation(token)));
-      } else if (req.method === 'GET' && /^\/invoice\/\d+$/.test(req.url)) {
+      } else if (req.method === 'GET' && /^\/order\/\d+$/.test(req.url)) {
         const id = req.url.split('/')[2];
         const order = await fetchWooOrderRaw(id);
         const shop = order.billing?.phone ? await findShopByPhone(order.billing.phone).catch(() => null) : null;
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(renderInvoiceHtml(order, shop));
+        res.end(renderOrderHtml(order, shop));
       } else if (req.method === 'GET' && req.url === '/api/config') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
           .end(JSON.stringify({ confirmationMethod: process.env.ORDER_CONFIRMATION_METHOD === 'link' ? 'link' : 'otp' }));
