@@ -13,8 +13,17 @@
   <option value="cancelled">Cancelled</option>
 </select>
 <button id="refreshBtn" type="button" class="linkbtn">Refresh</button>
+<button id="storesBtn" type="button" class="linkbtn">Registered stores</button>
 <p id="ordersStatus" role="status"></p>
 <div id="orderList"></div>
+</section>
+
+<section id="pageStores" hidden>
+<div class="row"><b>Registered stores</b><button id="closeStoresBtn" type="button" class="linkbtn">Close</button></div>
+<label for="storeSearch">Search by phone or name</label>
+<input id="storeSearch" type="text" placeholder="e.g. 98765 or shop name">
+<p id="storesStatus" role="status"></p>
+<div id="storeList"></div>
 </section>
 
 </main><script>
@@ -25,6 +34,7 @@ const money=n=>'₹'+Number(n||0).toFixed(2);
 function showPage(name){
   $('pageLogin').hidden = name !== 'login';
   $('pageOrders').hidden = name !== 'orders';
+  $('pageStores').hidden = name !== 'stores';
 }
 
 async function sha256hex(text) {
@@ -73,6 +83,52 @@ $('logoutBtn').onclick = () => {
 
 $('refreshBtn').onclick = loadOrders;
 $('statusFilter').onchange = loadOrders;
+
+$('storesBtn').onclick = () => { showPage('stores'); loadStores(''); };
+$('closeStoresBtn').onclick = () => showPage('orders');
+let storeSearchTimer = null;
+$('storeSearch').oninput = () => {
+  clearTimeout(storeSearchTimer);
+  storeSearchTimer = setTimeout(() => loadStores($('storeSearch').value), 300);
+};
+
+async function loadStores(term) {
+  const status = $('storesStatus');
+  const list = $('storeList');
+  status.textContent = 'Loading stores…'; status.className = 'busy';
+  try {
+    const response = await fetch('/api/shops?search=' + encodeURIComponent(term || ''));
+    if (!response.ok) throw new Error('request failed');
+    const shops = await response.json();
+    status.textContent = shops.length ? (shops.length + ' store' + (shops.length === 1 ? '' : 's')) : 'No registered stores match.';
+    status.className = '';
+    list.replaceChildren(...shops.map(renderStoreCard));
+  } catch (err) {
+    status.textContent = 'Could not load stores: ' + err.message; status.className = 'warn';
+    list.replaceChildren();
+  }
+}
+
+function renderStoreCard(shop) {
+  const card = document.createElement('div');
+  card.className = 'docPanel';
+  const info = document.createElement('p');
+  info.innerHTML = '<b>' + escapeHtml(shop.name || 'Unnamed store') + '</b><br>' +
+    escapeHtml(shop.phone || '') + (shop.secondaryPhone ? ' / ' + escapeHtml(shop.secondaryPhone) : '') +
+    (shop.address ? '<br>' + escapeHtml(shop.address) : '') +
+    (shop.gst ? '<br>GSTIN: ' + escapeHtml(shop.gst) : '<br><i>No GST number on file</i>');
+  card.append(info);
+  const links = document.createElement('p');
+  if (shop.panUrl) { const a = document.createElement('a'); a.href = shop.panUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View PAN'; links.append(a, document.createTextNode(' ')); }
+  if (shop.aadhaarUrl) { const a = document.createElement('a'); a.href = shop.aadhaarUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View Aadhaar'; links.append(a); }
+  if (!shop.panUrl && !shop.aadhaarUrl) links.append(document.createTextNode('No PAN or Aadhaar photo on file.'));
+  card.append(links);
+  return card;
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+}
 
 async function loadOrders() {
   const status = $('ordersStatus');
@@ -269,9 +325,9 @@ async function loadShopDocuments(phone, panel) {
     wrap.append(Object.assign(document.createElement('p'), { textContent: 'No registered store found for ' + phone + '.' }));
   } else {
     const info = document.createElement('p');
-    info.innerHTML = '<b>' + (shop.name ? shop.name.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : 'Unnamed store') + '</b><br>' +
-      (shop.address || '') + '<br>' + (shop.phone || phone) + (shop.secondaryPhone ? ' / ' + shop.secondaryPhone : '') +
-      (shop.gst ? '<br>GSTIN: ' + shop.gst : '<br><i>No GST number on file</i>');
+    info.innerHTML = '<b>' + escapeHtml(shop.name || 'Unnamed store') + '</b><br>' +
+      escapeHtml(shop.address || '') + '<br>' + escapeHtml(shop.phone || phone) + (shop.secondaryPhone ? ' / ' + escapeHtml(shop.secondaryPhone) : '') +
+      (shop.gst ? '<br>GSTIN: ' + escapeHtml(shop.gst) : '<br><i>No GST number on file</i>');
     wrap.append(info);
     const links = document.createElement('p');
     if (shop.panUrl) { const a = document.createElement('a'); a.href = shop.panUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View PAN'; links.append(a, document.createTextNode(' ')); }

@@ -659,6 +659,39 @@ async function findShopByPhone(phone) {
   return match ? customerToShop(match) : null;
 }
 
+// All registered stores, optionally narrowed by a phone or name search term --
+// backs the "Registered stores" browser on the Orders screen (orders.html),
+// so staff can look up a store's documents without first finding one of its
+// orders. Stores are WooCommerce customers whose username is "rua_<phone>"
+// (see shopUsername); everything else on the account is a different kind of
+// customer and is filtered out. The WooCommerce customers list is paged in
+// from most-recently-registered first, capped at 1000 records -- comfortably
+// above this pilot's store count -- so one slow store list can't page forever.
+async function listShops(search) {
+  const auth = wcAuthHeader();
+  const shops = [];
+  for (let page = 1; page <= 10; page++) {
+    const response = await fetch('https://ruahome.in/wp-json/wc/v3/customers?per_page=100&page=' + page + '&orderby=registered_date&order=desc', {
+      headers: { Authorization: auth },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new Error('Store list failed: HTTP ' + response.status);
+    const customers = await response.json();
+    for (const c of customers) {
+      if (c.username && c.username.startsWith('rua_')) shops.push(customerToShop(c));
+    }
+    if (customers.length < 100) break;
+  }
+  const term = String(search || '').trim().toLowerCase();
+  if (!term) return shops;
+  const digits = term.replace(/\D/g, '');
+  return shops.filter(s =>
+    (digits && ((s.phone || '').includes(digits) || (s.secondaryPhone || '').includes(digits))) ||
+    (s.name || '').toLowerCase().includes(term)
+  );
+}
+
 async function uploadShopPhoto(dataUrl, filenamePrefix) {
   const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(dataUrl || '');
   if (!match) throw new Error('Invalid photo data');
@@ -1026,6 +1059,10 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const query = new URL(req.url, 'http://internal');
         const shop = await findShopByPhone(query.searchParams.get('phone'));
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(shop || {}));
+      } else if (req.method === 'GET' && req.url.startsWith('/api/shops')) {
+        const query = new URL(req.url, 'http://internal');
+        const shops = await listShops(query.searchParams.get('search'));
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(shops));
       } else if (req.method === 'POST' && req.url === '/api/shop') {
         const body = await readJsonBody(req);
         const digits = String(body.phone || '').replace(/\D/g, '');
