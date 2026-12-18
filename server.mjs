@@ -116,6 +116,7 @@ async function fetchRuaOrders(status) {
       id: o.id,
       orderNumber: metaValue(o, 'rua_order_number') || ('#' + o.id),
       shop: metaValue(o, 'rua_shop') || o.billing?.first_name || '',
+      shopPhone: o.billing?.phone || '',
       staffName: metaValue(o, 'rua_staff_name') || '',
       otpVerifiedAt: metaValue(o, 'rua_otp_verified_at') || null,
       status: o.status,
@@ -468,6 +469,45 @@ function renderConfirmPage(token, entry) {
     '} catch { btn.disabled = false; document.getElementById("status").textContent = "Could not confirm. Check your connection and try again."; }' +
     '};' +
     '</script></main></html>';
+}
+
+// Printable invoice for a dispatched order -- opened from the Orders screen
+// (orders.html) so admin/dispatch staff have something to hand over or file
+// without needing wp-admin access. Built straight from the WooCommerce order
+// (no separate invoice records to keep in sync); the shop's GST number is a
+// best-effort lookup by billing phone and is simply omitted if it fails or
+// isn't on file, since the invoice should still render either way.
+function renderInvoiceHtml(order, shop) {
+  const metaValue = (key) => order.meta_data?.find(m => m.key === key)?.value || '';
+  const orderNumber = metaValue('rua_order_number') || ('#' + order.id);
+  const shopName = metaValue('rua_shop') || order.billing?.first_name || '';
+  const address = order.billing?.address_1 || shop?.address || '';
+  const phone = order.billing?.phone || '';
+  const gst = shop?.gst || '';
+  const rows = (order.line_items || []).map(li =>
+    '<tr><td>' + escapeHtml(li.name) + '</td><td style="text-align:center">' + escapeHtml(li.quantity) +
+    '</td><td style="text-align:right">₹' + Number(li.total).toFixed(2) + '</td></tr>'
+  ).join('');
+  return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>Invoice ' + escapeHtml(orderNumber) + ' — RUA HOME</title>' +
+    '<style>body{font:15px system-ui;color:#111;margin:0}main{max-width:640px;margin:auto;padding:24px}' +
+    'header{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #111;padding-bottom:12px;margin-bottom:16px}' +
+    'h1{font-size:20px;margin:0}table{width:100%;border-collapse:collapse;margin:16px 0}' +
+    'th{text-align:left;border-bottom:2px solid #111;padding:8px 6px}td{padding:8px 6px;border-bottom:1px solid #ddd}' +
+    '.total{font-weight:bold;font-size:17px}.muted{color:#555}' +
+    '#printBtn{background:#111;color:white;border:0;border-radius:8px;padding:10px 16px;font:inherit;cursor:pointer}' +
+    '@media print{#printBtn{display:none}}</style>' +
+    '<main><header><div><h1>RUA HOME</h1><div class="muted">ruahome.in</div></div>' +
+    '<div><button id="printBtn" type="button" onclick="window.print()">Print / Save as PDF</button></div></header>' +
+    '<p><b>Invoice for order ' + escapeHtml(orderNumber) + '</b><br>' +
+    'Date: ' + new Date(order.date_created).toLocaleString('en-IN') + '<br>Status: ' + escapeHtml(order.status) + '</p>' +
+    '<p><b>Billed to</b><br>' + escapeHtml(shopName) +
+    (address ? '<br>' + escapeHtml(address) : '') +
+    (phone ? '<br>' + escapeHtml(phone) : '') +
+    (gst ? '<br>GSTIN: ' + escapeHtml(gst) : '') + '</p>' +
+    '<table><tr><th>Item</th><th style="text-align:center">Qty</th><th style="text-align:right">Amount</th></tr>' +
+    rows + '<tr><td colspan="2" class="total">Total</td><td class="total" style="text-align:right">₹' + Number(order.total).toFixed(2) + '</td></tr></table>' +
+    '</main></html>';
 }
 
 function publicBaseUrl(req) {
@@ -930,6 +970,12 @@ export function createApp(requestPage = bridgeRequest, requestWcPage = bridgeWcR
         const token = new URL(req.url, 'http://internal').searchParams.get('t') || '';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(renderConfirmPage(token, getConfirmation(token)));
+      } else if (req.method === 'GET' && /^\/invoice\/\d+$/.test(req.url)) {
+        const id = req.url.split('/')[2];
+        const order = await fetchWooOrderRaw(id);
+        const shop = order.billing?.phone ? await findShopByPhone(order.billing.phone).catch(() => null) : null;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderInvoiceHtml(order, shop));
       } else if (req.method === 'GET' && req.url === '/api/config') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
           .end(JSON.stringify({ confirmationMethod: process.env.ORDER_CONFIRMATION_METHOD === 'link' ? 'link' : 'otp' }));

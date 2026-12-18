@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RUA HOME Sales — Orders</title><style>body{font:16px system-ui;background:#ffffff;color:#111;margin:0}header{background:#111;color:white;padding:20px}main{max-width:700px;margin:auto;padding:16px}section{background:white;padding:16px;border-radius:12px;margin-bottom:14px;border:1px solid #eee}label{display:block;margin:12px 0 4px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #bbb;border-radius:8px}button{background:#c0102b;color:white;margin-top:12px;border:0}small{color:#555}.warn{color:#c0102b;font-weight:bold}.ok{color:#111;font-weight:bold}.busy{color:#666}.linkbtn{background:none;color:#c0102b;text-decoration:underline;width:auto;padding:4px}article{padding:12px 0;border-bottom:1px solid #ddd}article:last-child{border-bottom:0}.row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:13px;font-weight:bold}.tag-ok{background:#e6f4ea;color:#1a7a33}.tag-warn{background:#fdeaea;color:#c0102b}.items{color:#444;font-size:14px;margin:6px 0}.statusRow{display:flex;gap:8px;align-items:center;margin-top:8px}.statusRow select{width:auto;flex:1}.statusRow button{width:auto;margin-top:0;padding:10px 14px}</style><header><b>RUA HOME / SALES</b><div>Orders — managers &amp; dispatch</div></header><main>
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RUA HOME Sales — Orders</title><style>body{font:16px system-ui;background:#ffffff;color:#111;margin:0}header{background:#111;color:white;padding:20px}main{max-width:700px;margin:auto;padding:16px}section{background:white;padding:16px;border-radius:12px;margin-bottom:14px;border:1px solid #eee}label{display:block;margin:12px 0 4px}input,select,button{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #bbb;border-radius:8px}button{background:#c0102b;color:white;margin-top:12px;border:0}small{color:#555}.warn{color:#c0102b;font-weight:bold}.ok{color:#111;font-weight:bold}.busy{color:#666}.linkbtn{background:none;color:#c0102b;text-decoration:underline;width:auto;padding:4px}article{padding:12px 0;border-bottom:1px solid #ddd}article:last-child{border-bottom:0}.row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:13px;font-weight:bold}.tag-ok{background:#e6f4ea;color:#1a7a33}.tag-warn{background:#fdeaea;color:#c0102b}.items{color:#444;font-size:14px;margin:6px 0}.statusRow{display:flex;gap:8px;align-items:center;margin-top:8px}.statusRow select{width:auto;flex:1}.statusRow button{width:auto;margin-top:0;padding:10px 14px}.docPanel{background:#fafafa;border:1px solid #eee;border-radius:8px;padding:10px;margin-top:8px}.docPanel label{margin:10px 0 3px;font-size:14px}.docPanel input{font-size:14px;padding:8px}.docPanel button{width:auto;margin-top:10px;padding:8px 14px}</style><header><b>RUA HOME / SALES</b><div>Orders — managers &amp; dispatch</div></header><main>
 
 <section id="pageLogin"><b>Dispatch &amp; order management</b><p>This is a separate login for managers and dispatch staff — not the sales app. It only shows orders placed through RUA HOME Sales.</p><label>Name</label><select id="manager"></select><label>Password</label><input id="managerPassword" type="password" placeholder="Password"><button id="loginBtn" type="button">Log in</button><p id="loginStatus" role="status"></p></section>
 
@@ -164,6 +164,30 @@ function renderOrder(o) {
     }
   }
 
+  const docsRow = document.createElement('div');
+  docsRow.className = 'items';
+  const invoiceLink = document.createElement('a');
+  invoiceLink.href = '/invoice/' + o.id;
+  invoiceLink.target = '_blank';
+  invoiceLink.rel = 'noopener';
+  invoiceLink.textContent = 'View invoice';
+  docsRow.append(invoiceLink, document.createTextNode(' \u00b7 '));
+  const docsBtn = document.createElement('button');
+  docsBtn.type = 'button';
+  docsBtn.className = 'linkbtn';
+  docsBtn.style.padding = '0';
+  docsBtn.textContent = 'View store documents';
+  docsRow.append(docsBtn);
+  article.append(docsRow);
+  const docsPanel = document.createElement('div');
+  docsPanel.hidden = true;
+  article.append(docsPanel);
+  docsBtn.onclick = () => {
+    if (!docsPanel.hidden) { docsPanel.hidden = true; docsBtn.textContent = 'View store documents'; return; }
+    docsBtn.textContent = 'Hide store documents';
+    loadShopDocuments(o.shopPhone, docsPanel);
+  };
+
   if (o.orderLatitude && o.orderLongitude) {
     const loc = document.createElement('div');
     loc.className = 'items';
@@ -207,6 +231,94 @@ function renderOrder(o) {
   statusRow.append(select, btn);
   article.append(statusRow, note);
   return article;
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+// Shows the registered store's own KYC/registration documents (PAN photo,
+// Aadhaar photo, GST number) -- these are captured once at shop sign-up (see
+// index.html's shop registration step, POST /api/shop) and live on the
+// matching WooCommerce customer record, not on the order itself, so this is
+// looked up separately by the order's billing phone number.
+async function loadShopDocuments(phone, panel) {
+  panel.hidden = false;
+  panel.replaceChildren(Object.assign(document.createElement('p'), { textContent: 'Loading store documents…', className: 'busy' }));
+  if (!phone) {
+    panel.replaceChildren(Object.assign(document.createElement('p'), { textContent: 'This order has no phone number on file to look up store documents by.', className: 'warn' }));
+    return;
+  }
+  let shop;
+  try {
+    const response = await fetch('/api/shop?phone=' + encodeURIComponent(phone));
+    if (!response.ok) throw new Error('lookup failed');
+    shop = await response.json();
+  } catch (err) {
+    panel.replaceChildren(Object.assign(document.createElement('p'), { textContent: 'Could not load store documents: ' + err.message, className: 'warn' }));
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'docPanel';
+  if (!shop || !shop.customerId) {
+    wrap.append(Object.assign(document.createElement('p'), { textContent: 'No registered store found for ' + phone + '.' }));
+  } else {
+    const info = document.createElement('p');
+    info.innerHTML = '<b>' + (shop.name ? shop.name.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : 'Unnamed store') + '</b><br>' +
+      (shop.address || '') + '<br>' + (shop.phone || phone) + (shop.secondaryPhone ? ' / ' + shop.secondaryPhone : '') +
+      (shop.gst ? '<br>GSTIN: ' + shop.gst : '<br><i>No GST number on file</i>');
+    wrap.append(info);
+    const links = document.createElement('p');
+    if (shop.panUrl) { const a = document.createElement('a'); a.href = shop.panUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View PAN'; links.append(a, document.createTextNode(' ')); }
+    if (shop.aadhaarUrl) { const a = document.createElement('a'); a.href = shop.aadhaarUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View Aadhaar'; links.append(a); }
+    if (!shop.panUrl && !shop.aadhaarUrl) links.append(document.createTextNode('No PAN or Aadhaar photo on file.'));
+    wrap.append(links);
+  }
+
+  // Upload/replace documents for this store -- keeps whatever name/address/GST
+  // already exist (upsertShop requires name+address, and only overwrites a
+  // document URL when a new photo is actually chosen), so admin staff can add
+  // a missing PAN/Aadhaar photo or GST number without re-typing the shop's
+  // full registration.
+  const form = document.createElement('div');
+  const gstLabel = document.createElement('label'); gstLabel.textContent = 'GST number';
+  const gstInput = document.createElement('input'); gstInput.value = shop?.gst || '';
+  const panLabel = document.createElement('label'); panLabel.textContent = 'PAN photo (upload to replace)';
+  const panInput = document.createElement('input'); panInput.type = 'file'; panInput.accept = 'image/*';
+  const aadhaarLabel = document.createElement('label'); aadhaarLabel.textContent = 'Aadhaar photo (upload to replace)';
+  const aadhaarInput = document.createElement('input'); aadhaarInput.type = 'file'; aadhaarInput.accept = 'image/*';
+  const saveBtn = document.createElement('button'); saveBtn.type = 'button'; saveBtn.textContent = 'Save documents';
+  const saveNote = document.createElement('p'); saveNote.setAttribute('role', 'status');
+  saveBtn.onclick = async () => {
+    if (!shop || (!shop.name && !shop.address)) {
+      saveNote.textContent = 'This phone number has no registered store yet -- register it from the sales app first.';
+      saveNote.className = 'warn';
+      return;
+    }
+    saveBtn.disabled = true;
+    saveNote.textContent = 'Saving…'; saveNote.className = 'busy';
+    try {
+      const body = { phone, name: shop.name, address: shop.address, secondaryPhone: shop.secondaryPhone, gst: gstInput.value };
+      if (panInput.files[0]) body.panPhoto = await fileToDataUrl(panInput.files[0]);
+      if (aadhaarInput.files[0]) body.aadhaarPhoto = await fileToDataUrl(aadhaarInput.files[0]);
+      const response = await fetch('/api/shop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'save failed');
+      saveNote.textContent = '✓ Saved'; saveNote.className = 'ok';
+      loadShopDocuments(phone, panel);
+    } catch (err) {
+      saveNote.textContent = '✗ Could not save: ' + err.message; saveNote.className = 'warn';
+      saveBtn.disabled = false;
+    }
+  };
+  form.append(gstLabel, gstInput, panLabel, panInput, aadhaarLabel, aadhaarInput, saveBtn, saveNote);
+  wrap.append(form);
+  panel.replaceChildren(wrap);
 }
 </script>
 </html>
