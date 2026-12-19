@@ -22,7 +22,9 @@
 <div class="row"><b>Registered stores</b><button id="closeStoresBtn" type="button" class="linkbtn">Close</button></div>
 <label for="storeSearch">Search by phone or name</label>
 <input id="storeSearch" type="text" placeholder="e.g. 98765 or shop name">
+<button id="addStoreBtn" type="button" class="linkbtn">+ Add new store</button>
 <p id="storesStatus" role="status"></p>
+<div id="newStoreSlot"></div>
 <div id="storeList"></div>
 </section>
 
@@ -92,7 +94,18 @@ $('storeSearch').oninput = () => {
   storeSearchTimer = setTimeout(() => loadStores($('storeSearch').value), 300);
 };
 
+$('addStoreBtn').onclick = () => {
+  const slot = $('newStoreSlot');
+  if (slot.firstChild) { slot.replaceChildren(); return; }
+  slot.replaceChildren(renderStoreForm(null, {
+    isNew: true,
+    onDone: () => { slot.replaceChildren(); loadStores($('storeSearch').value); },
+  }));
+};
+
+let lastStoreSearch = '';
 async function loadStores(term) {
+  lastStoreSearch = term || '';
   const status = $('storesStatus');
   const list = $('storeList');
   status.textContent = 'Loading stores…'; status.className = 'busy';
@@ -112,18 +125,93 @@ async function loadStores(term) {
 function renderStoreCard(shop) {
   const card = document.createElement('div');
   card.className = 'docPanel';
-  const info = document.createElement('p');
-  info.innerHTML = '<b>' + escapeHtml(shop.name || 'Unnamed store') + '</b><br>' +
-    escapeHtml(shop.phone || '') + (shop.secondaryPhone ? ' / ' + escapeHtml(shop.secondaryPhone) : '') +
-    (shop.address ? '<br>' + escapeHtml(shop.address) : '') +
-    (shop.gst ? '<br>GSTIN: ' + escapeHtml(shop.gst) : '<br><i>No GST number on file</i>');
-  card.append(info);
-  const links = document.createElement('p');
-  if (shop.panUrl) { const a = document.createElement('a'); a.href = shop.panUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View PAN'; links.append(a, document.createTextNode(' ')); }
-  if (shop.aadhaarUrl) { const a = document.createElement('a'); a.href = shop.aadhaarUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View Aadhaar'; links.append(a); }
-  if (!shop.panUrl && !shop.aadhaarUrl) links.append(document.createTextNode('No PAN or Aadhaar photo on file.'));
-  card.append(links);
+
+  function showView() {
+    card.replaceChildren();
+    const info = document.createElement('p');
+    info.innerHTML = '<b>' + escapeHtml(shop.name || 'Unnamed store') + '</b><br>' +
+      escapeHtml(shop.phone || '') + (shop.secondaryPhone ? ' / ' + escapeHtml(shop.secondaryPhone) : '') +
+      (shop.address ? '<br>' + escapeHtml(shop.address) : '') +
+      (shop.gst ? '<br>GSTIN: ' + escapeHtml(shop.gst) : '<br><i>No GST number on file</i>');
+    card.append(info);
+    const links = document.createElement('p');
+    if (shop.panUrl) { const a = document.createElement('a'); a.href = shop.panUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View PAN'; links.append(a, document.createTextNode(' ')); }
+    if (shop.aadhaarUrl) { const a = document.createElement('a'); a.href = shop.aadhaarUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'View Aadhaar'; links.append(a); }
+    if (!shop.panUrl && !shop.aadhaarUrl) links.append(document.createTextNode('No PAN or Aadhaar photo on file.'));
+    card.append(links);
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button'; editBtn.className = 'linkbtn'; editBtn.style.padding = '0'; editBtn.textContent = 'Edit store';
+    editBtn.onclick = () => card.replaceChildren(renderStoreForm(shop, {
+      isNew: false,
+      onCancel: showView,
+      onDone: (updated) => { shop = updated; showView(); },
+    }));
+    card.append(editBtn);
+  }
+  showView();
   return card;
+}
+
+// Shared add/edit form for a store -- used both for "+ Add new store" (shop
+// is null, phone is editable) and "Edit store" on an existing card (phone is
+// fixed, since it's the key the store is looked up by everywhere else: order
+// lookups, the per-order documents panel, etc). Posts to the same POST
+// /api/shop the sales app itself uses to register a store, so admin edits
+// here and sales-staff registration stay one system.
+function renderStoreForm(shop, { isNew, onDone, onCancel }) {
+  const form = document.createElement('div');
+  const title = document.createElement('p');
+  title.innerHTML = '<b>' + (isNew ? 'Add new store' : 'Edit ' + escapeHtml(shop.name || 'store')) + '</b>';
+  form.append(title);
+
+  const phoneLabel = document.createElement('label'); phoneLabel.textContent = 'Phone number (10 digits)';
+  const phoneInput = document.createElement('input'); phoneInput.value = shop?.phone || ''; phoneInput.disabled = !isNew;
+  const nameLabel = document.createElement('label'); nameLabel.textContent = 'Store name';
+  const nameInput = document.createElement('input'); nameInput.value = shop?.name || '';
+  const addressLabel = document.createElement('label'); addressLabel.textContent = 'Address';
+  const addressInput = document.createElement('input'); addressInput.value = shop?.address || '';
+  const secondaryLabel = document.createElement('label'); secondaryLabel.textContent = 'Secondary phone (optional)';
+  const secondaryInput = document.createElement('input'); secondaryInput.value = shop?.secondaryPhone || '';
+  const gstLabel = document.createElement('label'); gstLabel.textContent = 'GST number (optional)';
+  const gstInput = document.createElement('input'); gstInput.value = shop?.gst || '';
+  const panLabel = document.createElement('label'); panLabel.textContent = 'PAN photo' + (shop?.panUrl ? ' (upload to replace)' : '');
+  const panInput = document.createElement('input'); panInput.type = 'file'; panInput.accept = 'image/*';
+  const aadhaarLabel = document.createElement('label'); aadhaarLabel.textContent = 'Aadhaar photo' + (shop?.aadhaarUrl ? ' (upload to replace)' : '');
+  const aadhaarInput = document.createElement('input'); aadhaarInput.type = 'file'; aadhaarInput.accept = 'image/*';
+  const saveBtn = document.createElement('button'); saveBtn.type = 'button'; saveBtn.textContent = isNew ? 'Add store' : 'Save changes';
+  const cancelBtn = document.createElement('button'); cancelBtn.type = 'button'; cancelBtn.className = 'linkbtn'; cancelBtn.textContent = 'Cancel';
+  const note = document.createElement('p'); note.setAttribute('role', 'status');
+
+  cancelBtn.onclick = () => { if (onCancel) onCancel(); };
+  saveBtn.onclick = async () => {
+    saveBtn.disabled = true;
+    note.textContent = 'Saving…'; note.className = 'busy';
+    try {
+      const body = {
+        phone: isNew ? phoneInput.value : shop.phone,
+        name: nameInput.value,
+        address: addressInput.value,
+        secondaryPhone: secondaryInput.value,
+        gst: gstInput.value,
+      };
+      if (panInput.files[0]) body.panPhoto = await fileToDataUrl(panInput.files[0]);
+      if (aadhaarInput.files[0]) body.aadhaarPhoto = await fileToDataUrl(aadhaarInput.files[0]);
+      const response = await fetch('/api/shop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'save failed');
+      if (onDone) onDone(result);
+    } catch (err) {
+      note.textContent = '✗ Could not save: ' + err.message; note.className = 'warn';
+      saveBtn.disabled = false;
+    }
+  };
+
+  form.append(
+    phoneLabel, phoneInput, nameLabel, nameInput, addressLabel, addressInput,
+    secondaryLabel, secondaryInput, gstLabel, gstInput, panLabel, panInput,
+    aadhaarLabel, aadhaarInput, saveBtn, cancelBtn, note
+  );
+  return form;
 }
 
 function escapeHtml(s) {
